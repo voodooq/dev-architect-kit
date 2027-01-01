@@ -1,0 +1,27 @@
+{
+  "secret_scan": true,
+  "sha256_locks": [
+    {
+      "path": "README.md",
+      "sha256": "",
+      "start_marker": "",
+      "end_marker": "",
+      "normalize_newlines": true,
+      "description": "填入实际 SHA-256 后启用整文件或标记块防篡改锁定（留空自动跳过）"
+    }
+  ],
+  "forbidden_paths": [
+    ".env",
+    "deploy/prod/*",
+    "migrations/archive/*"
+  ],
+  "schema_checks": [
+    {
+      "path": "README.md",
+      "required_keywords": [],
+      "forbidden_keywords": [
+        "TODO_DO_NOT_SHIP"
+      ]
+    }
+  ]
+}

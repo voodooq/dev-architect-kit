@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dev-architect-kit"
+version = "0.1.0"
+description = "Zero-API-key deterministic local MCP server for dual-mode architecture review and Antigravity closed-loop workflows."
+requires-python = ">=3.10"
+dependencies = [
+    "mcp>=1.2.0",
+    "pydantic>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+dev-architect-kit = "dev_architect_kit.server:main"
+dev-architect-watcher = "dev_architect_kit.watcher:main"
+dev-architect-dispatch = "dev_architect_kit.dispatch_click:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

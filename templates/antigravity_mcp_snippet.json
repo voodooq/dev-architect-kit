@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "dev-architect-kit": {
+      "command": "C:\\path\\to\\dev-architect-kit\\.venv\\Scripts\\python.exe",
+      "args": [
+        "-m",
+        "dev_architect_kit.server"
+      ],
+      "env": {
+        "PYTHONPATH": "C:\\path\\to\\dev-architect-kit\\src",
+        "ALLOWED_WORKSPACE_ROOTS": "C:\\path\\to\\your-workspace",
+        "MAX_REVIEW_ROUNDS": "3",
+        "MAX_DIFF_CHARS": "50000",
+        "DEV_ARCHITECT_REVIEW_MODE": "strict"
+      }
+    }
+  }
+}
