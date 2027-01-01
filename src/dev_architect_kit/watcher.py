@@ -280,6 +280,9 @@ def _build_default_notifier(
         if event.new_state in {"TASK_READY", "NEEDS_REVISION"}:
             launch_uri = f"dak://accept?slug={quote(event.repo_slug, safe='')}"
             action_label = "一键接单"
+        elif event.new_state == "READY_FOR_REVIEW":
+            launch_uri = f"dak://review?slug={quote(event.repo_slug, safe='')}"
+            action_label = "一键审交卷"
         if no_popup:
             suffix = f" | launch={launch_uri}" if launch_uri else ""
             print(f"{title} | {message}{suffix}", flush=True)

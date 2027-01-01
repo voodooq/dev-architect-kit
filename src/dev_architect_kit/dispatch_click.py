@@ -1,4 +1,4 @@
-"""Safe handler for dak://accept?slug=<repo_slug> Toast activation."""
+"""Safe handler for dak://accept and dak://review Toast activation."""
 
 from __future__ import annotations
 
@@ -19,23 +19,13 @@ from dev_architect_kit.watcher import send_windows_popup
 from dev_architect_kit.workspace import write_clipboard
 
 SAFE_SLUG_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+VALID_DAK_ACTIONS: frozenset[str] = frozenset({"accept", "review"})
 PENDING_STATES: frozenset[str] = frozenset({"TASK_READY", "NEEDS_REVISION"})
+REVIEW_READY_STATES: frozenset[str] = frozenset({"READY_FOR_REVIEW"})
 ACCEPT_PROMPT = "/arch-loop 接单"
+REVIEW_PROMPT_PREFIX = "审核"
 
-_ACTIVATE_AND_SEND_SCRIPT = r"""
-$repoName = $env:DAK_TARGET_REPO
-$parentName = $env:DAK_TARGET_PARENT
-$ideKeyword = $env:DAK_IDE_KEYWORD
-$autoSend = ($env:DAK_AUTO_SEND -eq '1')
-$focusKeys = $env:DAK_IDE_CHAT_FOCUS_KEYS
-$clickOffsetX = if ($env:DAK_CHAT_CLICK_OFFSET_X) { [int]$env:DAK_CHAT_CLICK_OFFSET_X } else { 120 }
-$clickOffsetY = if ($env:DAK_CHAT_CLICK_OFFSET_Y) { [int]$env:DAK_CHAT_CLICK_OFFSET_Y } else { 95 }
-
-if (-not $repoName -or -not $ideKeyword) {
-    @{ activated = $false; sent = $false; reason = 'missing_target'; match_count = 0 } | ConvertTo-Json -Compress
-    exit 0
-}
-
+_DAK_WIN32_CS = r"""
 Add-Type @"
 using System;
 using System.Collections.Generic;
@@ -99,7 +89,25 @@ public static class DakWin32 {
     public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
 }
 "@
+"""
 
+_ACTIVATE_AND_SEND_SCRIPT = (
+    r"""
+$repoName = $env:DAK_TARGET_REPO
+$parentName = $env:DAK_TARGET_PARENT
+$ideKeyword = $env:DAK_IDE_KEYWORD
+$autoSend = ($env:DAK_AUTO_SEND -eq '1')
+$focusKeys = $env:DAK_IDE_CHAT_FOCUS_KEYS
+$clickOffsetX = if ($env:DAK_CHAT_CLICK_OFFSET_X) { [int]$env:DAK_CHAT_CLICK_OFFSET_X } else { 120 }
+$clickOffsetY = if ($env:DAK_CHAT_CLICK_OFFSET_Y) { [int]$env:DAK_CHAT_CLICK_OFFSET_Y } else { 95 }
+
+if (-not $repoName -or -not $ideKeyword) {
+    @{ activated = $false; sent = $false; reason = 'missing_target'; match_count = 0 } | ConvertTo-Json -Compress
+    exit 0
+}
+"""
+    + _DAK_WIN32_CS
+    + r"""
 $repoMatches = New-Object System.Collections.Generic.List[object]
 $parentMatches = New-Object System.Collections.Generic.List[object]
 $repoLower = $repoName.ToLowerInvariant()
@@ -203,6 +211,136 @@ Start-Sleep -Milliseconds 150
 @{ activated = $true; sent = $true; reason = 'sent'; match_count = 1; title = $target.title } | ConvertTo-Json -Compress
 exit 0
 """
+)
+
+_ACTIVATE_AND_SEND_REVIEW_SCRIPT = (
+    r"""
+$reviewKeyword = $env:DAK_REVIEW_KEYWORD
+$excludeKeyword = $env:DAK_EXCLUDE_KEYWORD
+$autoSend = ($env:DAK_AUTO_SEND -eq '1')
+$focusKeys = $env:DAK_REVIEW_FOCUS_KEYS
+$xRatio = 0.58
+if ($env:DAK_REVIEW_CLICK_X_RATIO) {
+    $parsedRatio = 0.0
+    if ([double]::TryParse($env:DAK_REVIEW_CLICK_X_RATIO, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsedRatio)) {
+        $xRatio = [Math]::Max(0.05, [Math]::Min(0.95, $parsedRatio))
+    }
+}
+$offsetY = 145
+if ($env:DAK_REVIEW_CLICK_OFFSET_Y) {
+    $parsedOffset = 0
+    if ([int]::TryParse($env:DAK_REVIEW_CLICK_OFFSET_Y, [ref]$parsedOffset) -and $parsedOffset -gt 0) {
+        $offsetY = $parsedOffset
+    }
+}
+
+if (-not $reviewKeyword) {
+    @{ activated = $false; sent = $false; reason = 'missing_target'; match_count = 0 } | ConvertTo-Json -Compress
+    exit 0
+}
+"""
+    + _DAK_WIN32_CS
+    + r"""
+$matchesList = New-Object System.Collections.Generic.List[object]
+$reviewLower = $reviewKeyword.ToLowerInvariant()
+$excludeLower = if ($excludeKeyword) { $excludeKeyword.ToLowerInvariant() } else { '' }
+
+$callback = [DakWin32+EnumWindowsProc]{
+    param([IntPtr]$hwnd, [IntPtr]$lparam)
+    if (-not [DakWin32]::IsWindowVisible($hwnd)) { return $true }
+    $len = [DakWin32]::GetWindowTextLength($hwnd)
+    if ($len -le 0) { return $true }
+    $wRect = New-Object DakWin32+RECT
+    if ([DakWin32]::GetWindowRect($hwnd, [ref]$wRect)) {
+        if (($wRect.Right - $wRect.Left) -lt 200 -or ($wRect.Bottom - $wRect.Top) -lt 150) { return $true }
+    }
+    $sb = New-Object System.Text.StringBuilder ($len + 1)
+    [void][DakWin32]::GetWindowText($hwnd, $sb, $sb.Capacity)
+    $title = $sb.ToString()
+    $lower = $title.ToLowerInvariant()
+    if ($lower.Contains($reviewLower) -and (-not $excludeLower -or -not $lower.Contains($excludeLower))) {
+        $matchesList.Add([pscustomobject]@{ hwnd = $hwnd; title = $title })
+    }
+    return $true
+}
+
+[void][DakWin32]::EnumWindows($callback, [IntPtr]::Zero)
+
+if ($matchesList.Count -eq 0) {
+    @{ activated = $false; sent = $false; reason = 'window_not_found'; match_count = 0 } | ConvertTo-Json -Compress
+    exit 0
+}
+if ($matchesList.Count -gt 1) {
+    @{ activated = $false; sent = $false; reason = 'window_ambiguous'; match_count = $matchesList.Count } | ConvertTo-Json -Compress
+    exit 0
+}
+
+$target = $matchesList[0]
+$targetHwnd = [IntPtr]$target.hwnd
+if ([DakWin32]::IsIconic($targetHwnd)) {
+    [void][DakWin32]::ShowWindow($targetHwnd, 9)
+}
+
+$fgHwnd = [DakWin32]::GetForegroundWindow()
+$dummyPid = [uint32]0
+$fgThread = if ($fgHwnd -ne [IntPtr]::Zero) { [DakWin32]::GetWindowThreadProcessId($fgHwnd, [ref]$dummyPid) } else { [uint32]0 }
+$curThread = [DakWin32]::GetCurrentThreadId()
+$attached = $false
+if ($fgThread -ne 0 -and $fgThread -ne $curThread) {
+    $attached = [DakWin32]::AttachThreadInput($curThread, $fgThread, $true)
+}
+try {
+    [void][DakWin32]::BringWindowToTop($targetHwnd)
+    [void][DakWin32]::SetForegroundWindow($targetHwnd)
+} finally {
+    if ($attached) {
+        [void][DakWin32]::AttachThreadInput($curThread, $fgThread, $false)
+    }
+}
+Start-Sleep -Milliseconds 150
+
+if ([DakWin32]::GetForegroundWindow() -ne $targetHwnd) {
+    @{ activated = $false; sent = $false; reason = 'foreground_verify_failed'; match_count = 1; title = $target.title } | ConvertTo-Json -Compress
+    exit 0
+}
+
+if (-not $autoSend) {
+    @{ activated = $true; sent = $false; reason = 'activated_copy_only'; match_count = 1; title = $target.title } | ConvertTo-Json -Compress
+    exit 0
+}
+
+Start-Sleep -Milliseconds 250
+if ([DakWin32]::GetForegroundWindow() -ne $targetHwnd) {
+    @{ activated = $false; sent = $false; reason = 'foreground_lost_before_send'; match_count = 1; title = $target.title } | ConvertTo-Json -Compress
+    exit 0
+}
+
+Add-Type -AssemblyName System.Windows.Forms | Out-Null
+
+if ($focusKeys) {
+    [System.Windows.Forms.SendKeys]::SendWait($focusKeys)
+    Start-Sleep -Milliseconds 200
+} else {
+    $rect = New-Object DakWin32+RECT
+    if ([DakWin32]::GetWindowRect($targetHwnd, [ref]$rect)) {
+        $clickX = [Math]::Max($rect.Left + 20, [Math]::Min($rect.Right - 20, $rect.Left + [int](($rect.Right - $rect.Left) * $xRatio)))
+        $clickY = [Math]::Max($rect.Top + 20, $rect.Bottom - $offsetY)
+        [void][DakWin32]::SetCursorPos($clickX, $clickY)
+        Start-Sleep -Milliseconds 60
+        [DakWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
+        [DakWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
+        Start-Sleep -Milliseconds 180
+    }
+}
+
+[System.Windows.Forms.SendKeys]::SendWait('^v')
+Start-Sleep -Milliseconds 150
+[System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+
+@{ activated = $true; sent = $true; reason = 'sent'; match_count = 1; title = $target.title } | ConvertTo-Json -Compress
+exit 0
+"""
+)
 
 
 def _validate_slug(slug: str) -> str:
@@ -213,12 +351,15 @@ def _validate_slug(slug: str) -> str:
 
 
 def parse_dak_uri(uri: str) -> tuple[str, str]:
-    """Parse and strictly validate a dak://accept?slug=<repo_slug> protocol URI."""
+    """Parse and strictly validate a dak://accept or dak://review protocol URI."""
     parsed = urlsplit(uri.strip())
     if parsed.scheme.lower() != "dak":
         raise ValueError(f"Unsupported URI scheme '{parsed.scheme}'. Expected 'dak'.")
-    if parsed.netloc.lower() != "accept" or parsed.path not in {"", "/"}:
-        raise ValueError(f"Unsupported dak action '{parsed.netloc}{parsed.path}'. Expected 'accept'.")
+    action = parsed.netloc.lower()
+    if action not in VALID_DAK_ACTIONS or parsed.path not in {"", "/"}:
+        raise ValueError(
+            f"Unsupported dak action '{parsed.netloc}{parsed.path}'. Expected one of {sorted(VALID_DAK_ACTIONS)}."
+        )
     query = parse_qs(parsed.query, keep_blank_values=True, strict_parsing=False)
     extra_keys = set(query.keys()) - {"slug"}
     if extra_keys:
@@ -226,7 +367,7 @@ def parse_dak_uri(uri: str) -> tuple[str, str]:
     slug_values = query.get("slug", [])
     if len(slug_values) != 1:
         raise ValueError("URI must contain exactly one 'slug' query parameter.")
-    return "accept", _validate_slug(slug_values[0])
+    return action, _validate_slug(slug_values[0])
 
 
 def select_target_window(
@@ -259,22 +400,30 @@ def select_target_window(
     return None
 
 
-def _default_activate_and_send(
-    repo_name: str,
-    ide_keyword: str,
-    auto_send: bool,
-    parent_name: str = "",
-) -> dict[str, Any]:
+def select_review_window(
+    windows: list[tuple[int, str]],
+    review_keyword: str = "Gemini",
+    exclude_keyword: str = "Antigravity",
+) -> tuple[int, str] | None:
+    """Return the matching review window only when uniquely matched and excluding the IDE window."""
+    review_needle = review_keyword.strip().lower()
+    exclude_needle = exclude_keyword.strip().lower()
+    if not review_needle:
+        return None
+    matches = [
+        (hwnd, title)
+        for hwnd, title in windows
+        if review_needle in title.lower()
+        and (not exclude_needle or exclude_needle not in title.lower())
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _run_powershell_activator(script: str, env: dict[str, str]) -> dict[str, Any]:
     if platform.system() != "Windows":
         return {"activated": False, "sent": False, "reason": "unsupported_os"}
 
-    encoded = base64.b64encode(_ACTIVATE_AND_SEND_SCRIPT.encode("utf-16le")).decode("ascii")
-    env = dict(os.environ)
-    env["DAK_TARGET_REPO"] = repo_name
-    env["DAK_TARGET_PARENT"] = parent_name
-    env["DAK_IDE_KEYWORD"] = ide_keyword
-    env["DAK_AUTO_SEND"] = "1" if auto_send else "0"
-
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
     proc = subprocess.run(
         [
             "powershell.exe",
@@ -307,6 +456,52 @@ def _default_activate_and_send(
     return parsed if isinstance(parsed, dict) else {"activated": False, "sent": False, "reason": "bad_response"}
 
 
+def _default_activate_and_send(
+    repo_name: str,
+    ide_keyword: str,
+    auto_send: bool,
+    parent_name: str = "",
+) -> dict[str, Any]:
+    env = dict(os.environ)
+    env["DAK_TARGET_REPO"] = repo_name
+    env["DAK_TARGET_PARENT"] = parent_name
+    env["DAK_IDE_KEYWORD"] = ide_keyword
+    env["DAK_AUTO_SEND"] = "1" if auto_send else "0"
+    return _run_powershell_activator(_ACTIVATE_AND_SEND_SCRIPT, env)
+
+
+def _default_activate_and_send_review(
+    review_keyword: str,
+    exclude_keyword: str,
+    auto_send: bool,
+) -> dict[str, Any]:
+    env = dict(os.environ)
+    env["DAK_REVIEW_KEYWORD"] = review_keyword
+    env["DAK_EXCLUDE_KEYWORD"] = exclude_keyword
+    env["DAK_AUTO_SEND"] = "1" if auto_send else "0"
+    return _run_powershell_activator(_ACTIVATE_AND_SEND_REVIEW_SCRIPT, env)
+
+
+def _load_bridge_status(slug: str, settings: Settings) -> tuple[str, dict[str, Any] | None]:
+    safe_slug = _validate_slug(slug)
+    bridge_root = settings.bridge_dir.resolve()
+    repo_dir = (bridge_root / safe_slug).resolve()
+    try:
+        repo_dir.relative_to(bridge_root)
+    except ValueError as exc:
+        raise ValueError(f"Slug '{slug}' escapes bridge directory.") from exc
+
+    status_file = repo_dir / "status.json"
+    if not status_file.is_file():
+        return safe_slug, None
+
+    try:
+        status = json.loads(status_file.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return safe_slug, {}
+    return safe_slug, status if isinstance(status, dict) else {}
+
+
 def dispatch_accept(
     slug: str,
     settings: Settings,
@@ -318,35 +513,9 @@ def dispatch_accept(
     popup_sender: Callable[..., bool] | None = None,
 ) -> dict[str, Any]:
     """Validate pending status for slug, copy /arch-loop 接单, and safely activate/send."""
-    safe_slug = _validate_slug(slug)
-    bridge_root = settings.bridge_dir.resolve()
-    repo_dir = (bridge_root / safe_slug).resolve()
-    try:
-        repo_dir.relative_to(bridge_root)
-    except ValueError as exc:
-        raise ValueError(f"Slug '{slug}' escapes bridge directory.") from exc
-
-    status_file = repo_dir / "status.json"
-    if not status_file.is_file():
-        return {
-            "ok": False,
-            "reason": "not_pending",
-            "slug": safe_slug,
-            "state": "",
-            "copied": False,
-            "activated": False,
-            "sent": False,
-        }
-
-    try:
-        status = json.loads(status_file.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
-        status = {}
-    if not isinstance(status, dict):
-        status = {}
-
-    state = str(status.get("state") or "").strip().upper()
-    if state not in PENDING_STATES:
+    safe_slug, status = _load_bridge_status(slug, settings)
+    state = str((status or {}).get("state") or "").strip().upper()
+    if status is None or state not in PENDING_STATES:
         return {
             "ok": False,
             "reason": "not_pending",
@@ -415,12 +584,95 @@ def dispatch_accept(
     }
 
 
+def dispatch_review(
+    slug: str,
+    settings: Settings,
+    *,
+    auto_send: bool = True,
+    review_keyword: str = "Gemini",
+    exclude_keyword: str = "Antigravity",
+    activator: Callable[[str, str, bool], dict[str, Any]] | None = None,
+    clipboard_writer: Callable[[str], None] | None = None,
+    popup_sender: Callable[..., bool] | None = None,
+) -> dict[str, Any]:
+    """Validate READY_FOR_REVIEW status for slug, copy 审核 <repo_name>, and safely activate/send to Gemini Desktop."""
+    safe_slug, status = _load_bridge_status(slug, settings)
+    state = str((status or {}).get("state") or "").strip().upper()
+    if status is None or state not in REVIEW_READY_STATES:
+        return {
+            "ok": False,
+            "reason": "not_ready_for_review",
+            "slug": safe_slug,
+            "state": state,
+            "copied": False,
+            "activated": False,
+            "sent": False,
+        }
+
+    repo_path = str(status.get("repo_path") or "").strip()
+    repo_path_obj = Path(repo_path) if repo_path else None
+    repo_name = repo_path_obj.name if repo_path_obj and repo_path_obj.name else safe_slug
+
+    prompt_text = f"{REVIEW_PROMPT_PREFIX} {repo_name}"
+    clip_fn = clipboard_writer or write_clipboard
+    clip_fn(prompt_text)
+
+    effective_auto_send = auto_send and os.environ.get("DAK_AUTO_SEND", "1") != "0"
+    notify_fn = popup_sender or send_windows_popup
+
+    try:
+        if activator is not None:
+            act_res = activator(review_keyword, exclude_keyword, effective_auto_send)
+        else:
+            act_res = _default_activate_and_send_review(
+                review_keyword,
+                exclude_keyword,
+                effective_auto_send,
+            )
+    except Exception as exc:  # noqa: BLE001
+        act_res = {"activated": False, "sent": False, "reason": f"activator_error: {exc}"}
+
+    activated = bool(act_res.get("activated", False))
+    sent = bool(act_res.get("sent", False))
+    reason = str(act_res.get("reason") or ("sent" if sent else "window_not_found"))
+
+    if not activated:
+        notify_fn(
+            "[dev-architect-kit] 未自动发送",
+            f"未自动发送（{reason}），已复制 {prompt_text} 到剪贴板",
+        )
+        return {
+            "ok": False,
+            "reason": reason,
+            "slug": safe_slug,
+            "repo_name": repo_name,
+            "state": state,
+            "copied": True,
+            "activated": False,
+            "sent": False,
+        }
+
+    return {
+        "ok": True,
+        "reason": reason,
+        "slug": safe_slug,
+        "repo_name": repo_name,
+        "state": state,
+        "copied": True,
+        "activated": True,
+        "sent": sent,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for dev-architect-dispatch."""
     parser = argparse.ArgumentParser(
-        description="Handle dak://accept?slug=<repo_slug> notifications safely."
+        description="Handle dak://accept and dak://review notifications safely."
     )
-    parser.add_argument("uri", help="Protocol URI (e.g. dak://accept?slug=demo-12345678).")
+    parser.add_argument(
+        "uri",
+        help="Protocol URI (e.g. dak://accept?slug=demo-12345678 or dak://review?slug=demo-12345678).",
+    )
     parser.add_argument(
         "--bridge-dir",
         default="",
@@ -429,12 +681,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--copy-only",
         action="store_true",
-        help="Copy /arch-loop 接单 and activate the window without sending keystrokes.",
+        help="Copy prompt and activate the target window without sending keystrokes.",
     )
     args = parser.parse_args(argv)
 
     try:
-        _action, slug = parse_dak_uri(args.uri)
+        action, slug = parse_dak_uri(args.uri)
     except ValueError as exc:
         print(f"[ERROR] {exc}", flush=True)
         return 2
@@ -445,12 +697,22 @@ def main(argv: list[str] | None = None) -> int:
         settings = Settings.load()
 
     ide_keyword = os.environ.get("DAK_IDE_WINDOW_KEYWORD", "Antigravity").strip() or "Antigravity"
-    result = dispatch_accept(
-        slug,
-        settings,
-        auto_send=not args.copy_only,
-        ide_keyword=ide_keyword,
-    )
+    if action == "review":
+        review_keyword = os.environ.get("DAK_REVIEW_WINDOW_KEYWORD", "Gemini").strip() or "Gemini"
+        result = dispatch_review(
+            slug,
+            settings,
+            auto_send=not args.copy_only,
+            review_keyword=review_keyword,
+            exclude_keyword=ide_keyword,
+        )
+    else:
+        result = dispatch_accept(
+            slug,
+            settings,
+            auto_send=not args.copy_only,
+            ide_keyword=ide_keyword,
+        )
     print(json.dumps(result, ensure_ascii=False), flush=True)
     return 0
 

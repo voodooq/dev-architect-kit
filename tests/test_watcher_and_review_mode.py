@@ -20,8 +20,11 @@ from dev_architect_kit.bridge import (
 from dev_architect_kit.config import Settings
 from dev_architect_kit.dispatch_click import (
     ACCEPT_PROMPT,
+    REVIEW_PROMPT_PREFIX,
     dispatch_accept,
+    dispatch_review,
     parse_dak_uri,
+    select_review_window,
     select_target_window,
 )
 from dev_architect_kit.watcher import (
@@ -302,14 +305,18 @@ class TestWatcherAndReviewMode(unittest.TestCase):
 
     def test_parse_dak_uri_validation(self) -> None:
         self.assertEqual(parse_dak_uri("dak://accept?slug=demo-12345678"), ("accept", "demo-12345678"))
+        self.assertEqual(parse_dak_uri("dak://review?slug=demo-12345678"), ("review", "demo-12345678"))
         invalid_uris = [
             "http://accept?slug=demo-12345678",
             "dak://exec?slug=demo-12345678",
             "dak://accept?slug=../secret",
+            "dak://review?slug=../secret",
             "dak://accept?slug=demo;whoami",
             "dak://accept?slug=demo&cmd=calc",
+            "dak://review?slug=demo&cmd=calc",
             "dak://accept?slug=",
             "dak://accept",
+            "dak://review",
         ]
         for bad in invalid_uris:
             with self.assertRaises(ValueError, msg=f"Should reject: {bad}"):
@@ -326,6 +333,22 @@ class TestWatcherAndReviewMode(unittest.TestCase):
         self.assertIsNone(select_target_window(windows, "GammaRepo"))
         # 歧义多窗口必须返回 None，严禁误发按键
         self.assertIsNone(select_target_window(windows, "BetaRepo"))
+
+    def test_select_review_window_uniqueness(self) -> None:
+        single_gemini = [
+            (201, "Gemini - Architect"),
+            (202, "Gemini Notes - Antigravity"),
+            (203, "Explorer"),
+        ]
+        self.assertEqual(select_review_window(single_gemini), (201, "Gemini - Architect"))
+        self.assertIsNone(select_review_window([(202, "Gemini Notes - Antigravity")]))
+        self.assertIsNone(select_review_window([(203, "Explorer")]))
+        # 多个 Gemini 窗口存在歧义时必须返回 None，严禁误发按键
+        multi_gemini = [
+            (201, "Gemini - Architect"),
+            (204, "Google Gemini"),
+        ]
+        self.assertIsNone(select_review_window(multi_gemini))
 
     def test_dispatch_accept_lifecycle_and_fallback(self) -> None:
         slug = "demo-12345678"
@@ -405,6 +428,96 @@ class TestWatcherAndReviewMode(unittest.TestCase):
         self.assertFalse(fallback_res["sent"])
         self.assertEqual(len(popups), 1)
         self.assertIn("DemoRepo", popups[0][1])
+
+    def test_dispatch_review_lifecycle_and_fallback(self) -> None:
+        slug = "demo-12345678"
+        status_file = self.bridge_dir / slug / "status.json"
+        status_file.parent.mkdir(parents=True, exist_ok=True)
+
+        def write_state(state: str) -> None:
+            status_file.write_text(
+                json.dumps(
+                    {
+                        "repo_slug": slug,
+                        "repo_path": r"C:\path\to\DemoRepo",
+                        "state": state,
+                        "task_id": "t-review",
+                        "updated_at": "2027-01-01T00:00:00+00:00",
+                        "last_actor": "antigravity",
+                        "summary": "ready for review",
+                        "review_mode": "strict",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        copied: list[str] = []
+        calls: list[tuple[str, str, bool]] = []
+        popups: list[tuple[str, str]] = []
+
+        # 1. 非 READY_FOR_REVIEW 状态必须跳过
+        for invalid_state in ("TASK_READY", "APPROVED", "IDLE"):
+            write_state(invalid_state)
+            res = dispatch_review(
+                slug,
+                self.settings,
+                activator=lambda r, e, a: calls.append((r, e, a)) or {"activated": True, "sent": True},
+                clipboard_writer=copied.append,
+                popup_sender=lambda t, m, **kw: popups.append((t, m)) or True,
+            )
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["reason"], "not_ready_for_review")
+        self.assertEqual(copied, [])
+        self.assertEqual(calls, [])
+
+        # 2. READY_FOR_REVIEW 状态复制“审核 DemoRepo”并调用 activator
+        write_state("READY_FOR_REVIEW")
+        ok_res = dispatch_review(
+            slug,
+            self.settings,
+            auto_send=True,
+            activator=lambda r, e, a: calls.append((r, e, a)) or {"activated": True, "sent": True, "reason": "sent"},
+            clipboard_writer=copied.append,
+            popup_sender=lambda t, m, **kw: popups.append((t, m)) or True,
+        )
+        self.assertTrue(ok_res["ok"])
+        self.assertTrue(ok_res["copied"])
+        self.assertTrue(ok_res["activated"])
+        self.assertTrue(ok_res["sent"])
+        expected_prompt = f"{REVIEW_PROMPT_PREFIX} DemoRepo"
+        self.assertEqual(copied, [expected_prompt])
+        self.assertEqual(calls, [("Gemini", "Antigravity", True)])
+
+        # 3. DAK_AUTO_SEND=0 时必须禁用自动按键
+        with mock.patch.dict(os.environ, {"DAK_AUTO_SEND": "0"}, clear=False):
+            dispatch_review(
+                slug,
+                self.settings,
+                auto_send=True,
+                activator=lambda r, e, a: calls.append((r, e, a)) or {"activated": True, "sent": False, "reason": "activated_copy_only"},
+                clipboard_writer=copied.append,
+                popup_sender=lambda t, m, **kw: popups.append((t, m)) or True,
+            )
+        self.assertEqual(calls[-1], ("Gemini", "Antigravity", False))
+
+        # 4. activator 抛异常时触发回退弹窗且不崩溃
+        def _boom(_r: str, _e: str, _a: bool) -> dict[str, object]:
+            raise RuntimeError("win32 boom")
+
+        fallback_res = dispatch_review(
+            slug,
+            self.settings,
+            activator=_boom,
+            clipboard_writer=copied.append,
+            popup_sender=lambda t, m, **kw: popups.append((t, m)) or True,
+        )
+        self.assertFalse(fallback_res["ok"])
+        self.assertTrue(fallback_res["copied"])
+        self.assertFalse(fallback_res["activated"])
+        self.assertFalse(fallback_res["sent"])
+        self.assertEqual(len(popups), 1)
+        self.assertIn(f"已复制 {expected_prompt} 到剪贴板", popups[0][1])
+        self.assertIn("activator_error: win32 boom", popups[0][1])
 
     def test_watcher_single_project_filter_and_cli(self) -> None:
         repo_a_dir = self.ws / "RepoAlpha"
@@ -494,7 +607,7 @@ class TestWatcherAndReviewMode(unittest.TestCase):
             return True
 
         notify = _build_default_notifier(no_popup=False, popup_sender=fake_sender)
-        for state in ("TASK_READY", "NEEDS_REVISION", "APPROVED"):
+        for state in ("TASK_READY", "NEEDS_REVISION", "READY_FOR_REVIEW", "APPROVED"):
             notify(
                 BridgeEvent(
                     repo_slug="demo-12345678",
@@ -513,8 +626,10 @@ class TestWatcherAndReviewMode(unittest.TestCase):
         self.assertEqual(recorded[0]["launch_uri"], "dak://accept?slug=demo-12345678")
         self.assertEqual(recorded[0]["action_label"], "一键接单")
         self.assertEqual(recorded[1]["launch_uri"], "dak://accept?slug=demo-12345678")
-        self.assertEqual(recorded[2]["launch_uri"], "")
-        self.assertEqual(recorded[2]["action_label"], "")
+        self.assertEqual(recorded[2]["launch_uri"], "dak://review?slug=demo-12345678")
+        self.assertEqual(recorded[2]["action_label"], "一键审交卷")
+        self.assertEqual(recorded[3]["launch_uri"], "")
+        self.assertEqual(recorded[3]["action_label"], "")
 
 
 if __name__ == "__main__":

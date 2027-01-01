@@ -21,6 +21,7 @@ dev = [
 dev-architect-kit = "dev_architect_kit.server:main"
 dev-architect-watcher = "dev_architect_kit.watcher:main"
 dev-architect-dispatch = "dev_architect_kit.dispatch_click:main"
+dev-architect-tray-engine = "dev_architect_kit.tray_state:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

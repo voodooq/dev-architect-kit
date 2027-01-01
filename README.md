@@ -147,13 +147,46 @@ To remove it later:
 powershell -ExecutionPolicy Bypass -File .\scripts\register_dak_protocol.ps1 -Unregister
 ```
 
-When you click a `TASK_READY` / `NEEDS_REVISION` Toast (or its action button), `dispatch_click.py`:
+When you click a `TASK_READY` / `NEEDS_REVISION` Toast (or its **「一键接单」** button), `dispatch_click.py`:
 1. Strictly validates `dak://accept?slug=<repo_slug>` (no arbitrary commands or extra query params);
 2. Verifies `bridge/<repo_slug>/status.json` is currently `TASK_READY` or `NEEDS_REVISION`;
-3. Copies `/arch-loop 接单` to the clipboard;
-4. Sends `Ctrl+V` + `Enter` **only** if a single unique window matching both `repo_name` and `Antigravity` (overridable via `DAK_IDE_WINDOW_KEYWORD`) is verified as the active foreground window (`GetForegroundWindow()`). Otherwise, it leaves the prompt on your clipboard and shows a fallback notification.
+3. Copies `/arch-loop 接单 <repo_path>` to the clipboard;
+4. Sends `Ctrl+V` + `Enter` **only** if a single unique window matching both `repo_name` (or parent directory name fallback) and `Antigravity` (overridable via `DAK_IDE_WINDOW_KEYWORD`) is verified as the active foreground window (`GetForegroundWindow()`). Otherwise, it leaves the prompt on your clipboard and shows a fallback notification.
+
+When Antigravity finishes a task (`READY_FOR_REVIEW`), clicking the **「一键审交卷」** Toast button triggers `dak://review?slug=<repo_slug>`, which:
+1. Strictly validates the URI and verifies `bridge/<repo_slug>/status.json` is currently `READY_FOR_REVIEW`;
+2. Copies `审核 <repo_name>` to the clipboard;
+3. Matches a single unique window containing `DAK_REVIEW_WINDOW_KEYWORD` (default `Gemini`) while excluding `DAK_IDE_WINDOW_KEYWORD` (default `Antigravity`), double-verifies `GetForegroundWindow()`, clicks the bottom chat input box (or sends `DAK_REVIEW_FOCUS_KEYS` if set), pastes, and presses `Enter`.
+
+Optional review-toast environment variables:
+- `DAK_REVIEW_WINDOW_KEYWORD`: Window title keyword for Gemini Desktop (default: `Gemini`).
+- `DAK_REVIEW_CLICK_X_RATIO`: Horizontal click ratio inside the Gemini window (default: `0.58`).
+- `DAK_REVIEW_CLICK_OFFSET_Y`: Vertical offset in pixels from the bottom edge (default: `145`).
+- `DAK_REVIEW_FOCUS_KEYS`: Optional `SendKeys` sequence to focus the chat input instead of clicking.
 
 Set `DAK_AUTO_SEND=0` (or pass `--copy-only`) to disable automatic keystrokes while keeping clipboard + window activation.
+
+---
+
+## Windows System Tray Client (Phase 1)
+
+Double-click `scripts\Start-BridgeTray.bat` to launch the zero-dependency, windowless Windows System Tray client (`scripts\BridgeTrayApp.ps1` + `dev_architect_kit.tray_state`):
+
+- **Auto check-in**: Detects visible Antigravity IDE windows (`EnumWindows`) matching known bridge repos or depth 1–2 folders under `ALLOWED_WORKSPACE_ROOTS`, registering them as `ONLINE` and logging `CHECK-IN`.
+- **Lifecycle & TTL rules**:
+  - `IN_PROGRESS` with no update for `>= 15` minutes flags the row as **stale** and emits a deduplicated `WARN` log/alert.
+  - `IDLE` / `APPROVED` projects transition to `IDLE` after `30` minutes of inactivity.
+  - Inactive projects auto-transition to `OFFLINE` after `15` minutes with a closed IDE window or `2` hours of total inactivity, and auto-revive to `ONLINE` when the IDE window re-opens or a new active task arrives.
+- **Tray monitor & actions**: Double-click the colored tray icon to toggle the Monitor panel (closing with `X` hides to tray; `Exit` stops the engine cleanly). Includes `Accept Task` (`dak://accept`), `Review Report` (`dak://review`), `Open Report`, `Open Folder`, `Toggle Offline` (persisted in gitignored `bridge\.tray_overrides.json`), `Show Offline`, `Pause Refresh`, and color-coded live event logs (`Clear Log` / `Copy Log`).
+- **Headless CLI**:
+
+```powershell
+# Single JSON snapshot (no popup)
+.\.venv\Scripts\python.exe -m dev_architect_kit.tray_state --once --no-popup
+
+# Streaming NDJSON mode used by BridgeTrayApp.ps1
+.\.venv\Scripts\python.exe -m dev_architect_kit.tray_state --stream --interval 2
+```
 
 ---
 
