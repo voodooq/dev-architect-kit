@@ -229,7 +229,7 @@ function Invoke-DispatchAction {
     if ($Manual) {
         Reset-AutoRoundCount -Slug $Slug
         if ($null -ne $script:lblAutoRounds) {
-            $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count 0 -MaxRounds (Get-AutoMaxRounds)
+            $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count 0 -MaxRounds (Get-AutoMaxRounds -Slug $Slug)
         }
     }
 }
@@ -257,6 +257,70 @@ function Set-PrimaryButtonStyle {
     $Button.Font = $script:primaryBtnFont
 }
 
+function Select-ListViewRowBySlug {
+    param([string]$Slug)
+    if ($null -eq $script:listView -or -not $Slug) { return $false }
+    foreach ($item in $script:listView.Items) {
+        if ([string]$item.Tag -eq $Slug) {
+            $script:listView.SelectedItems.Clear()
+            $item.Selected = $true
+            $item.Focused = $true
+            return $true
+        }
+    }
+    return $false
+}
+
+function Select-DefaultListViewRow {
+    if ($null -eq $script:listView -or $script:listView.Items.Count -eq 0) { return }
+    $lockedSlug = Get-LockedReviewSlug
+    $actionableStates = @("TASK_READY", "NEEDS_REVISION", "READY_FOR_REVIEW")
+    $p1 = $null
+    $p2 = $null
+    $p3 = $null
+    $p4 = $null
+
+    foreach ($item in $script:listView.Items) {
+        $slug = [string]$item.Tag
+        $proj = $script:projectsBySlug[$slug]
+        if ($null -eq $proj) { continue }
+        $state = ([string]$proj.bridge_state).Trim().ToUpperInvariant()
+        $presence = ([string]$proj.presence).Trim().ToUpperInvariant()
+        $isActionable = ($actionableStates -contains $state)
+        $isLocked = ($lockedSlug -and $slug -eq $lockedSlug)
+
+        if ($isLocked -and $isActionable -and $null -eq $p1) {
+            $p1 = $item
+            break
+        }
+        if ($isActionable -and $null -eq $p2) {
+            $p2 = $item
+        }
+        if ($isLocked -and $null -eq $p3) {
+            $p3 = $item
+        }
+        if ($presence -eq "ONLINE" -and $null -eq $p4) {
+            $p4 = $item
+        }
+    }
+
+    $target = if ($null -ne $p1) {
+        $p1
+    } elseif ($null -ne $p2) {
+        $p2
+    } elseif ($null -ne $p3) {
+        $p3
+    } elseif ($null -ne $p4) {
+        $p4
+    } else {
+        $script:listView.Items[0]
+    }
+
+    $script:listView.SelectedItems.Clear()
+    $target.Selected = $true
+    $target.Focused = $true
+}
+
 function Update-ActionButtonsState {
     if ($null -eq $script:btnAccept) { return }
     $proj = Get-SelectedProject
@@ -270,7 +334,7 @@ function Update-ActionButtonsState {
         return
     }
 
-    $state = [string]$proj.bridge_state
+    $state = ([string]$proj.bridge_state).Trim().ToUpperInvariant()
     if ($state -eq "TASK_READY" -or $state -eq "NEEDS_REVISION") {
         Set-PrimaryButtonStyle -Button $script:btnAccept -BackColor ([System.Drawing.Color]::FromArgb(230, 126, 34))
         Reset-PrimaryButtonStyle -Button $script:btnReview
@@ -396,14 +460,17 @@ function Update-LockProjectOptions {
     $script:lastLockSignature = $sig
     $prevSlug = Get-LockedReviewSlug
 
+    $script:updatingLockOptions = $true
     $script:cmbLockProject.BeginUpdate()
+    $restoreIndex = 0
+    $restoredSavedLock = $false
     try {
         $script:cmbLockProject.Items.Clear()
         $script:lockComboSlugs.Clear()
         [void]$script:cmbLockProject.Items.Add("(None)")
         $script:lockComboSlugs.Add("")
 
-        $restoreIndex = 0
+        $targetSlug = if ($prevSlug) { $prevSlug } else { $script:savedLockSlug }
         foreach ($entry in $entries) {
             $label = if ([int]$nameCounts[$entry.RepoName] -gt 1) {
                 $tail = if ($entry.Slug.Length -gt 8) { $entry.Slug.Substring($entry.Slug.Length - 8) } else { $entry.Slug }
@@ -413,13 +480,20 @@ function Update-LockProjectOptions {
             }
             $newIdx = $script:cmbLockProject.Items.Add($label)
             $script:lockComboSlugs.Add([string]$entry.Slug)
-            if ($prevSlug -and $entry.Slug -eq $prevSlug) {
+            if ($targetSlug -and $entry.Slug -eq $targetSlug) {
                 $restoreIndex = $newIdx
             }
         }
         $script:cmbLockProject.SelectedIndex = $restoreIndex
+        $restoredSavedLock = (-not $prevSlug -and $restoreIndex -gt 0 -and [bool]$script:savedLockSlug)
     } finally {
         $script:cmbLockProject.EndUpdate()
+        $script:updatingLockOptions = $false
+    }
+
+    if ($restoredSavedLock -and $script:listView.SelectedItems.Count -eq 0) {
+        [void](Select-ListViewRowBySlug -Slug $script:savedLockSlug)
+        Sync-LimitControlsForSlug -Slug (Get-ActiveLimitSlug)
     }
 }
 
@@ -436,6 +510,7 @@ function Pause-AutoDispatch {
     if ($LabelSuffix -and $null -ne $script:lblAutoRounds) {
         $script:lblAutoRounds.Text = $LabelSuffix
     }
+    Save-TraySettings
     $level = if ($Alert) { "WARN" } else { "EVENT" }
     Append-LogLine -Timestamp "" -Level $level -RepoName "AUTO" -Message "[AUTO] $Reason"
     if ($Alert -and $null -ne $script:notifyIcon) {
@@ -448,9 +523,150 @@ function Pause-AutoDispatch {
     }
 }
 
+function Normalize-LimitString {
+    param([string]$Raw)
+    $cleaned = if ($Raw) { $Raw.Trim() } else { "" }
+    if ($script:validLimitValues -contains $cleaned) {
+        return $cleaned
+    }
+    return "3"
+}
+
+function Get-TraySettingsPath {
+    if (-not $script:bridgeDir) { return "" }
+    return (Join-Path $script:bridgeDir ".tray_settings.json")
+}
+
+function Load-TraySettings {
+    $safeDefault = ($env:DAK_REVIEW_COPY_ONLY -eq "1")
+    $showOfflineDefault = $true
+    $autoAcceptDefault = $false
+    $autoReviewDefault = $false
+    $script:savedLockSlug = ""
+    $script:defaultLimit = "3"
+    $script:perProjectLimits = @{}
+
+    $settingsPath = Get-TraySettingsPath
+    $safeReviewVal = $safeDefault
+    $showOfflineVal = $showOfflineDefault
+    $autoAcceptVal = $autoAcceptDefault
+    $autoReviewVal = $autoReviewDefault
+
+    if ($settingsPath -and (Test-Path -LiteralPath $settingsPath)) {
+        try {
+            $rawText = [System.IO.File]::ReadAllText($settingsPath, [System.Text.Encoding]::UTF8)
+            $parsed = $rawText | ConvertFrom-Json
+            if ($null -ne $parsed) {
+                if ($null -ne $parsed.PSObject.Properties["safe_review"]) {
+                    $safeReviewVal = [bool]$parsed.safe_review
+                }
+                if ($null -ne $parsed.PSObject.Properties["show_offline"]) {
+                    $showOfflineVal = [bool]$parsed.show_offline
+                }
+                if ($null -ne $parsed.PSObject.Properties["auto_accept"]) {
+                    $autoAcceptVal = [bool]$parsed.auto_accept
+                }
+                if ($null -ne $parsed.PSObject.Properties["auto_review"]) {
+                    $autoReviewVal = [bool]$parsed.auto_review
+                }
+                if ($null -ne $parsed.PSObject.Properties["lock_slug"]) {
+                    $script:savedLockSlug = ([string]$parsed.lock_slug).Trim()
+                }
+                if ($null -ne $parsed.PSObject.Properties["default_limit"]) {
+                    $script:defaultLimit = Normalize-LimitString -Raw ([string]$parsed.default_limit)
+                }
+                if ($null -ne $parsed.PSObject.Properties["per_project_limits"] -and $null -ne $parsed.per_project_limits) {
+                    foreach ($prop in $parsed.per_project_limits.PSObject.Properties) {
+                        $k = ([string]$prop.Name).Trim()
+                        $v = ([string]$prop.Value).Trim()
+                        if ($k -and ($script:validLimitValues -contains $v)) {
+                            $script:perProjectLimits[$k] = $v
+                        }
+                    }
+                }
+            }
+        } catch {
+            # Ignore corrupt settings JSON and fall back cleanly to defaults.
+        }
+    }
+
+    $script:loadingSettings = $true
+    try {
+        if ($null -ne $script:chkSafeReview) { $script:chkSafeReview.Checked = $safeReviewVal }
+        if ($null -ne $script:chkShowOffline) { $script:chkShowOffline.Checked = $showOfflineVal }
+        if ($null -ne $script:chkAutoAccept) { $script:chkAutoAccept.Checked = $autoAcceptVal }
+        if ($null -ne $script:chkAutoReview) { $script:chkAutoReview.Checked = $autoReviewVal }
+        if ($null -ne $script:cmbAutoLimit) {
+            $script:cmbAutoLimit.SelectedItem = $script:defaultLimit
+        }
+        if ($null -ne $script:lblAutoRounds) {
+            $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count 0 -MaxRounds (Get-AutoMaxRounds)
+        }
+    } finally {
+        $script:loadingSettings = $false
+    }
+}
+
+function Save-TraySettings {
+    if ($script:loadingSettings -or -not $script:bridgeDir) { return }
+    $settingsPath = Get-TraySettingsPath
+    if (-not $settingsPath) { return }
+
+    try {
+        if (-not (Test-Path -LiteralPath $script:bridgeDir)) {
+            [void](New-Item -ItemType Directory -Path $script:bridgeDir -Force)
+        }
+        $limitsOrdered = [ordered]@{}
+        foreach ($key in ($script:perProjectLimits.Keys | Sort-Object)) {
+            $val = [string]$script:perProjectLimits[$key]
+            if ($script:validLimitValues -contains $val) {
+                $limitsOrdered[[string]$key] = $val
+            }
+        }
+        $payload = [ordered]@{
+            safe_review = [bool]($null -ne $script:chkSafeReview -and $script:chkSafeReview.Checked)
+            show_offline = [bool]($null -ne $script:chkShowOffline -and $script:chkShowOffline.Checked)
+            auto_accept = [bool]($null -ne $script:chkAutoAccept -and $script:chkAutoAccept.Checked)
+            auto_review = [bool]($null -ne $script:chkAutoReview -and $script:chkAutoReview.Checked)
+            lock_slug = [string]$script:savedLockSlug
+            default_limit = (Normalize-LimitString -Raw $script:defaultLimit)
+            per_project_limits = $limitsOrdered
+        }
+        $jsonText = ($payload | ConvertTo-Json -Depth 4) + "`n"
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($settingsPath, $jsonText, $utf8NoBom)
+    } catch {
+        Append-LogLine -Timestamp "" -Level "ERROR" -RepoName "tray" -Message "Failed to save .tray_settings.json: $($_.Exception.Message)"
+    }
+}
+
+function Get-ActiveLimitSlug {
+    if ($null -ne $script:listView -and $script:listView.SelectedItems.Count -gt 0) {
+        $selSlug = [string]$script:listView.SelectedItems[0].Tag
+        if ($selSlug) { return $selSlug }
+    }
+    $lockedSlug = Get-LockedReviewSlug
+    if ($lockedSlug) { return $lockedSlug }
+    return ""
+}
+
+function Get-ProjectLimitString {
+    param([string]$Slug = "")
+    if ($Slug -and $script:perProjectLimits.ContainsKey($Slug)) {
+        return (Normalize-LimitString -Raw ([string]$script:perProjectLimits[$Slug]))
+    }
+    return (Normalize-LimitString -Raw $script:defaultLimit)
+}
+
 function Get-AutoMaxRounds {
-    if ($null -eq $script:cmbAutoLimit) { return 3 }
-    $selected = [string]$script:cmbAutoLimit.SelectedItem
+    param([string]$Slug = "")
+    if ($Slug) {
+        $selected = Get-ProjectLimitString -Slug $Slug
+    } elseif ($null -ne $script:cmbAutoLimit -and $null -ne $script:cmbAutoLimit.SelectedItem) {
+        $selected = [string]$script:cmbAutoLimit.SelectedItem
+    } else {
+        $selected = Normalize-LimitString -Raw $script:defaultLimit
+    }
     if ($selected -eq "Unlimited") {
         return 0
     }
@@ -459,6 +675,34 @@ function Get-AutoMaxRounds {
         return $parsed
     }
     return 3
+}
+
+function Sync-LimitControlsForSlug {
+    param([string]$Slug = "")
+    if ($null -eq $script:cmbAutoLimit) { return }
+    $limitStr = Get-ProjectLimitString -Slug $Slug
+    $maxRounds = Get-AutoMaxRounds -Slug $Slug
+    $activeCount = 0
+    if ($Slug) {
+        $proj = $script:projectsBySlug[$Slug]
+        $taskId = if ($null -ne $proj) { [string]$proj.task_id } else { "" }
+        $roundKey = "$Slug|$taskId"
+        if ($script:autoRoundCounts.ContainsKey($roundKey)) {
+            $activeCount = [int]$script:autoRoundCounts[$roundKey]
+        }
+    }
+    $script:lastAutoRoundCount = $activeCount
+
+    $script:updatingLimitControl = $true
+    try {
+        $script:cmbAutoLimit.SelectedItem = $limitStr
+    } finally {
+        $script:updatingLimitControl = $false
+    }
+
+    if ($null -ne $script:lblAutoRounds) {
+        $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count $activeCount -MaxRounds $maxRounds
+    }
 }
 
 function Reset-AutoRoundCount {
@@ -493,11 +737,11 @@ function Queue-AutoDispatchCandidates {
     $lockedSlug = Get-LockedReviewSlug
     $autoAcceptOn = ($null -ne $script:chkAutoAccept -and $script:chkAutoAccept.Checked)
     $autoReviewOn = ($null -ne $script:chkAutoReview -and $script:chkAutoReview.Checked)
-    $maxRounds = Get-AutoMaxRounds
 
     foreach ($proj in $Projects) {
         $slug = [string]$proj.repo_slug
         if (-not $slug) { continue }
+        $maxRounds = Get-AutoMaxRounds -Slug $slug
         $repoName = [string]$proj.repo_name
         if (-not $repoName) { $repoName = $slug }
         $state = [string]$proj.bridge_state
@@ -597,7 +841,7 @@ function Process-AutoDispatchQueue {
     $script:autoQueue.RemoveAt(0)
     $script:autoWaitLoggedKeys.Remove($item.Fingerprint) | Out-Null
 
-    $maxRounds = Get-AutoMaxRounds
+    $maxRounds = Get-AutoMaxRounds -Slug ([string]$item.Slug)
     $roundKey = [string]$item.RoundKey
     $used = if ($script:autoRoundCounts.ContainsKey($roundKey)) { [int]$script:autoRoundCounts[$roundKey] } else { 0 }
     if ($maxRounds -gt 0 -and $used -ge $maxRounds) {
@@ -820,15 +1064,21 @@ function Update-TraySnapshot {
             [void]$script:listView.Items.Add($item)
             if ($selectedSlug -and $slug -eq $selectedSlug) {
                 $item.Selected = $true
+                $item.Focused = $true
             }
         }
     } finally {
         $script:listView.EndUpdate()
     }
 
-    Update-ActionButtonsState
-    Update-TrayQuickActions -Projects @($snap.projects)
     Update-LockProjectOptions -Projects @($snap.projects)
+    if ($script:listView.SelectedItems.Count -eq 0 -and $script:listView.Items.Count -gt 0) {
+        Select-DefaultListViewRow
+    }
+
+    Update-ActionButtonsState
+    Sync-LimitControlsForSlug -Slug (Get-ActiveLimitSlug)
+    Update-TrayQuickActions -Projects @($snap.projects)
     if (-not $SkipEvents) {
         Queue-AutoDispatchCandidates -Projects @($snap.projects)
     }
@@ -868,6 +1118,13 @@ $script:dynamicMenuItems = New-Object System.Collections.Generic.List[System.Win
 $script:lastQuickActionsSignature = ""
 $script:lockComboSlugs = New-Object System.Collections.Generic.List[string]
 $script:lastLockSignature = ""
+$script:updatingLockOptions = $false
+$script:validLimitValues = @("3", "6", "10", "Unlimited")
+$script:loadingSettings = $false
+$script:updatingLimitControl = $false
+$script:savedLockSlug = ""
+$script:defaultLimit = "3"
+$script:perProjectLimits = @{}
 $script:autoBaselineDone = $false
 $script:autoDispatchedFingerprints = New-Object 'System.Collections.Generic.HashSet[string]'
 $script:autoRoundCounts = @{}
@@ -977,6 +1234,9 @@ $script:chkSafeReview.Text = "Safe Review (Copy Only)"
 $script:chkSafeReview.AutoSize = $true
 $script:chkSafeReview.Checked = $false
 $script:chkSafeReview.Margin = New-Object System.Windows.Forms.Padding(0, 0, 16, 0)
+$script:chkSafeReview.Add_CheckedChanged({
+    Save-TraySettings
+})
 
 $script:chkShowOffline = New-Object System.Windows.Forms.CheckBox
 $script:chkShowOffline.Text = "Show Offline"
@@ -984,6 +1244,7 @@ $script:chkShowOffline.AutoSize = $true
 $script:chkShowOffline.Checked = $true
 $script:chkShowOffline.Margin = New-Object System.Windows.Forms.Padding(0, 0, 16, 0)
 $script:chkShowOffline.Add_CheckedChanged({
+    Save-TraySettings
     if ($script:lastSnapshotLine) {
         Update-TraySnapshot -JsonLine $script:lastSnapshotLine -SkipEvents
     }
@@ -1012,8 +1273,9 @@ $script:chkAutoAccept.Checked = $false
 $script:chkAutoAccept.Margin = New-Object System.Windows.Forms.Padding(0, 3, 14, 0)
 $script:chkAutoAccept.Add_CheckedChanged({
     if ($script:chkAutoAccept.Checked -and $null -ne $script:lblAutoRounds) {
-        $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count $script:lastAutoRoundCount -MaxRounds (Get-AutoMaxRounds)
+        $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count $script:lastAutoRoundCount -MaxRounds (Get-AutoMaxRounds -Slug (Get-ActiveLimitSlug))
     }
+    Save-TraySettings
 })
 
 $script:chkAutoReview = New-Object System.Windows.Forms.CheckBox
@@ -1024,12 +1286,13 @@ $script:chkAutoReview.Margin = New-Object System.Windows.Forms.Padding(0, 3, 14,
 $script:chkAutoReview.Add_CheckedChanged({
     if ($script:chkAutoReview.Checked) {
         if ($null -ne $script:lblAutoRounds) {
-            $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count $script:lastAutoRoundCount -MaxRounds (Get-AutoMaxRounds)
+            $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count $script:lastAutoRoundCount -MaxRounds (Get-AutoMaxRounds -Slug (Get-ActiveLimitSlug))
         }
-        if (-not (Get-LockedReviewSlug)) {
+        if (-not $script:loadingSettings -and -not (Get-LockedReviewSlug)) {
             Append-LogLine -Timestamp "" -Level "WARN" -RepoName "AUTO" -Message "[AUTO] Select a Lock project for Auto-Review to avoid cross-session sends."
         }
     }
+    Save-TraySettings
 })
 
 $lblLock = New-Object System.Windows.Forms.Label
@@ -1044,6 +1307,17 @@ $script:cmbLockProject.Margin = New-Object System.Windows.Forms.Padding(0, 0, 14
 [void]$script:cmbLockProject.Items.Add("(None)")
 $script:lockComboSlugs.Add("")
 $script:cmbLockProject.SelectedIndex = 0
+$script:cmbLockProject.Add_SelectedIndexChanged({
+    if ($script:updatingLockOptions -or $script:loadingSettings) { return }
+    $lockedSlug = Get-LockedReviewSlug
+    $script:savedLockSlug = $lockedSlug
+    if ($lockedSlug) {
+        [void](Select-ListViewRowBySlug -Slug $lockedSlug)
+        Update-ActionButtonsState
+    }
+    Sync-LimitControlsForSlug -Slug (Get-ActiveLimitSlug)
+    Save-TraySettings
+})
 
 $lblLimit = New-Object System.Windows.Forms.Label
 $lblLimit.Text = "Limit:"
@@ -1057,9 +1331,18 @@ $script:cmbAutoLimit.Margin = New-Object System.Windows.Forms.Padding(0, 0, 14, 
 [void]$script:cmbAutoLimit.Items.AddRange(@("3", "6", "10", "Unlimited"))
 $script:cmbAutoLimit.SelectedIndex = 0
 $script:cmbAutoLimit.Add_SelectedIndexChanged({
-    if ($null -ne $script:lblAutoRounds) {
-        $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count $script:lastAutoRoundCount -MaxRounds (Get-AutoMaxRounds)
+    if ($script:updatingLimitControl -or $script:loadingSettings) { return }
+    $selectedLimit = Normalize-LimitString -Raw ([string]$script:cmbAutoLimit.SelectedItem)
+    $activeSlug = Get-ActiveLimitSlug
+    if ($activeSlug) {
+        $script:perProjectLimits[$activeSlug] = $selectedLimit
+    } else {
+        $script:defaultLimit = $selectedLimit
     }
+    if ($null -ne $script:lblAutoRounds) {
+        $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count $script:lastAutoRoundCount -MaxRounds (Get-AutoMaxRounds -Slug $activeSlug)
+    }
+    Save-TraySettings
 })
 
 $script:lblAutoRounds = New-Object System.Windows.Forms.Label
@@ -1131,7 +1414,10 @@ $script:listView.GridLines = $true
 $script:listView.FullRowSelect = $true
 $script:listView.MultiSelect = $false
 $script:listView.HideSelection = $false
-$script:listView.Add_SelectedIndexChanged({ Update-ActionButtonsState })
+$script:listView.Add_SelectedIndexChanged({
+    Update-ActionButtonsState
+    Sync-LimitControlsForSlug -Slug (Get-ActiveLimitSlug)
+})
 $script:listView.Add_DoubleClick({
     $proj = Get-SelectedProject
     if ($null -eq $proj) { return }
@@ -1189,6 +1475,7 @@ $split.Panel2.Controls.Add($logActionBar)
 
 $script:form.Controls.Add($split)
 $script:form.Controls.Add($topPanel)
+Load-TraySettings
 Update-ActionButtonsState
 
 function Toggle-MonitorWindow {

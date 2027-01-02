@@ -208,6 +208,38 @@ class TestTrayExeEntry(unittest.TestCase):
                         0,
                     )
 
+    def test_tray_script_has_auto_select_and_lock_sync_logic(self) -> None:
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "BridgeTrayApp.ps1"
+        raw = script_path.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertTrue(all(byte < 128 for byte in raw))
+        text = raw.decode("ascii")
+        self.assertIn("function Select-ListViewRowBySlug", text)
+        self.assertIn("function Select-DefaultListViewRow", text)
+        self.assertIn("$script:cmbLockProject.Add_SelectedIndexChanged", text)
+        self.assertIn("Select-ListViewRowBySlug -Slug $lockedSlug", text)
+        self.assertIn("([string]$proj.bridge_state).Trim().ToUpperInvariant()", text)
+        self.assertIn("$script:listView.SelectedItems.Count -eq 0", text)
+        self.assertIn("$target.Focused = $true", text)
+
+    def test_tray_script_has_settings_persistence_and_per_project_limit(self) -> None:
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "BridgeTrayApp.ps1"
+        raw = script_path.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertTrue(all(byte < 128 for byte in raw))
+        text = raw.decode("ascii")
+        for token in (
+            ".tray_settings.json",
+            "function Load-TraySettings",
+            "function Save-TraySettings",
+            "per_project_limits",
+            "function Get-ProjectLimitString",
+            "function Sync-LimitControlsForSlug",
+            "Get-AutoMaxRounds -Slug",
+            "function Get-ActiveLimitSlug",
+        ):
+            self.assertIn(token, text)
+
 
 if __name__ == "__main__":
     unittest.main()
