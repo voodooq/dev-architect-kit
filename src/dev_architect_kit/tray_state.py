@@ -39,6 +39,7 @@ POPUP_TRANSITION_STATES: frozenset[str] = frozenset(
 )
 
 MANUAL_OVERRIDES_FILENAME = ".tray_overrides.json"
+TRAY_SETTINGS_FILENAME = ".tray_settings.json"
 
 _PRESENCE_ORDER: dict[str, int] = {
     "ONLINE": 0,
@@ -247,7 +248,38 @@ class TrayStateManager:
         self._auto_checked_in: dict[str, dict[str, Any]] = {}
         self._manual_overrides: dict[str, dict[str, Any]] = {}
         self._last_overrides_sig: tuple[int, int] | None = None
+        self._last_settings_sig: tuple[int, int] | None = None
+        self._autopilot_flags: tuple[bool, bool] = (False, False)
         self._last_active_ide_slug = ""
+
+    def _read_tray_autopilot_flags(self) -> tuple[bool, bool]:
+        """Read (auto_accept, auto_review) from .tray_settings.json with stat-signature caching."""
+        settings_path = self.settings.bridge_dir / TRAY_SETTINGS_FILENAME
+        if not settings_path.is_file():
+            self._last_settings_sig = None
+            self._autopilot_flags = (False, False)
+            return self._autopilot_flags
+        try:
+            st = settings_path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return self._autopilot_flags
+        if self._last_settings_sig == sig:
+            return self._autopilot_flags
+        self._last_settings_sig = sig
+        try:
+            raw = json.loads(settings_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            self._autopilot_flags = (False, False)
+            return self._autopilot_flags
+        if not isinstance(raw, dict):
+            self._autopilot_flags = (False, False)
+            return self._autopilot_flags
+        self._autopilot_flags = (
+            bool(raw.get("auto_accept", False)),
+            bool(raw.get("auto_review", False)),
+        )
+        return self._autopilot_flags
 
     def set_manual_offline(self, slug: str, offline: bool) -> None:
         """Persist a manual offline override for a repository slug."""
@@ -766,20 +798,27 @@ class TrayStateManager:
                     )
                 )
                 if should_popup:
-                    launch_uri = ""
-                    action_label = ""
-                    if bridge_state in {"TASK_READY", "NEEDS_REVISION"}:
-                        launch_uri = f"dak://accept?slug={quote(slug, safe='')}"
-                        action_label = "一键接单"
-                    elif bridge_state == "READY_FOR_REVIEW":
-                        launch_uri = f"dak://review?slug={quote(slug, safe='')}"
-                        action_label = "一键审交卷"
-                    self._popup_sender(
-                        title,
-                        message,
-                        launch_uri=launch_uri,
-                        action_label=action_label,
+                    # NOTE: 自动驾驶开启时跳过对应状态的系统 Toast，防止右下角常驻置顶通知遮挡聊天输入框
+                    auto_accept, auto_review = self._read_tray_autopilot_flags()
+                    suppress_popup = (
+                        (bridge_state in {"TASK_READY", "NEEDS_REVISION"} and auto_accept)
+                        or (bridge_state == "READY_FOR_REVIEW" and auto_review)
                     )
+                    if not suppress_popup:
+                        launch_uri = ""
+                        action_label = ""
+                        if bridge_state in {"TASK_READY", "NEEDS_REVISION"}:
+                            launch_uri = f"dak://accept?slug={quote(slug, safe='')}"
+                            action_label = "一键接单"
+                        elif bridge_state == "READY_FOR_REVIEW":
+                            launch_uri = f"dak://review?slug={quote(slug, safe='')}"
+                            action_label = "一键审交卷"
+                        self._popup_sender(
+                            title,
+                            message,
+                            launch_uri=launch_uri,
+                            action_label=action_label,
+                        )
 
             sessions.append(
                 ProjectSession(

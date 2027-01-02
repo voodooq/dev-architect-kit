@@ -763,6 +763,40 @@ class TestWatcherAndReviewMode(unittest.TestCase):
         self.assertIn("input=bootstrap", runner_src)
         self.assertNotIn("-EncodedCommand", runner_src)
 
+    def test_dispatch_scripts_multipoint_probe_occluder_and_ps51_ast(self) -> None:
+        import base64
+
+        from dev_architect_kit.dispatch_click import (
+            _ACTIVATE_AND_SEND_REVIEW_SCRIPT,
+            _ACTIVATE_AND_SEND_SCRIPT,
+        )
+
+        for label, script in (
+            ("accept", _ACTIVATE_AND_SEND_SCRIPT),
+            ("review", _ACTIVATE_AND_SEND_REVIEW_SCRIPT),
+        ):
+            self.assertIn("Find-DakUnoccludedPoint", script)
+            self.assertIn("occluded_by", script)
+            encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+            ps_check = (
+                f"$t=$null;$e=$null;"
+                f"[void][System.Management.Automation.Language.Parser]::ParseInput("
+                f"[System.Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{encoded}')),"
+                f"[ref]$t,[ref]$e);"
+                f"if($e.Count -gt 0){{$e|ForEach-Object{{Write-Error $_.Message}};exit 1}}"
+            )
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "-"],
+                input=ps_check,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"{label} AST failed: {proc.stderr or proc.stdout}")
+
 
 if __name__ == "__main__":
     unittest.main()

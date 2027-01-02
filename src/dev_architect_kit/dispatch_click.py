@@ -87,18 +87,38 @@ function Invoke-DakActivate([IntPtr]$hwnd) {
     }
     return ([DakWin32]::GetForegroundWindow() -eq $hwnd)
 }
-function Test-DakUnoccluded([IntPtr]$hwnd, [int]$x, [int]$y) {
-    $pt = New-Object DakWin32+POINT; $pt.X = $x; $pt.Y = $y
-    $hit = [DakWin32]::WindowFromPoint($pt)
-    $root = if ($hit -ne [IntPtr]::Zero) { [DakWin32]::GetAncestor($hit, 2) } else { [IntPtr]::Zero }
-    if ($root -eq $hwnd) { return $true }
-    Start-Sleep -Milliseconds 300
-    [void][DakWin32]::BringWindowToTop($hwnd)
-    [void][DakWin32]::SetForegroundWindow($hwnd)
-    Start-Sleep -Milliseconds 100
-    $hit = [DakWin32]::WindowFromPoint($pt)
-    $root = if ($hit -ne [IntPtr]::Zero) { [DakWin32]::GetAncestor($hit, 2) } else { [IntPtr]::Zero }
-    return ($root -eq $hwnd)
+function Find-DakUnoccludedPoint([IntPtr]$hwnd, $candidates) {
+    $lastRoot = [IntPtr]::Zero
+    for ($pass = 1; $pass -le 2; $pass++) {
+        foreach ($cand in $candidates) {
+            $pt = New-Object DakWin32+POINT; $pt.X = [int]$cand.x; $pt.Y = [int]$cand.y
+            $hit = [DakWin32]::WindowFromPoint($pt)
+            $root = if ($hit -ne [IntPtr]::Zero) { [DakWin32]::GetAncestor($hit, 2) } else { [IntPtr]::Zero }
+            if ($root -eq $hwnd) {
+                $m = if ($cand.PSObject.Properties['method']) { [string]$cand.method } else { '' }
+                return @{ x = [int]$cand.x; y = [int]$cand.y; occluder = ''; method = $m }
+            }
+            if ($root -ne [IntPtr]::Zero) { $lastRoot = $root }
+        }
+        if ($pass -eq 1) {
+            Start-Sleep -Milliseconds 300
+            [void][DakWin32]::BringWindowToTop($hwnd)
+            [void][DakWin32]::SetForegroundWindow($hwnd)
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    $occluder = ''
+    if ($lastRoot -ne [IntPtr]::Zero) {
+        $len = [DakWin32]::GetWindowTextLength($lastRoot)
+        if ($len -gt 0) {
+            $sb = New-Object System.Text.StringBuilder ($len + 1)
+            [void][DakWin32]::GetWindowText($lastRoot, $sb, $sb.Capacity)
+            $occluder = $sb.ToString()
+        } else {
+            $occluder = "hwnd_$lastRoot"
+        }
+    }
+    return @{ x = -1; y = -1; occluder = $occluder; method = '' }
 }
 function Find-DakUiaInput([IntPtr]$hwnd, $rect) {
     try {
@@ -115,7 +135,7 @@ function Find-DakUiaInput([IntPtr]$hwnd, $rect) {
         $minTop = $rect.Top + [int]($winH * 0.40)
         # Reject full-window/panel Document containers so Electron apps fall back to safe coords.
         $maxInputH = [int]($winH * 0.35)
-        $best = $null; $bestB = -1.0; $bestW = -1.0; $bestX = 0; $bestY = 0
+        $best = $null; $bestB = -1.0; $bestW = -1.0; $bestX = 0; $bestY = 0; $bestL = 0
         foreach ($el in $els) {
             try {
                 if ($el.Current.IsOffscreen -or -not $el.Current.IsEnabled -or -not $el.Current.IsKeyboardFocusable) { continue }
@@ -126,11 +146,11 @@ function Find-DakUiaInput([IntPtr]$hwnd, $rect) {
                 $cy = [int]($br.Top + ($br.Height / 2.0))
                 if ($cx -lt $rect.Left -or $cx -gt $rect.Right -or $cy -lt $rect.Top -or $cy -gt $rect.Bottom) { continue }
                 if ($br.Bottom -gt ($bestB + 4) -or ([Math]::Abs($br.Bottom - $bestB) -le 4 -and $br.Width -gt $bestW)) {
-                    $best = $el; $bestB = $br.Bottom; $bestW = $br.Width; $bestX = $cx; $bestY = $cy
+                    $best = $el; $bestB = $br.Bottom; $bestW = $br.Width; $bestX = $cx; $bestY = $cy; $bestL = [int]$br.Left
                 }
             } catch {}
         }
-        if ($null -ne $best) { return [pscustomobject]@{ element = $best; x = $bestX; y = $bestY } }
+        if ($null -ne $best) { return [pscustomobject]@{ element = $best; x = $bestX; y = $bestY; left = $bestL; width = [int]$bestW } }
     } catch {}
     return $null
 }
@@ -221,19 +241,28 @@ if ($focusKeys) {
     $rect = New-Object DakWin32+RECT
     if ([DakWin32]::GetWindowRect($targetHwnd, [ref]$rect)) {
         $uiaHit = Find-DakUiaInput $targetHwnd $rect
+        $candidates = New-Object System.Collections.Generic.List[object]
+        $clampX = { param($v) [Math]::Max($rect.Left + 20, [Math]::Min($rect.Right - 20, [int]$v)) }
+        $clampY = { param($v) [Math]::Max($rect.Top + 20, [Math]::Min($rect.Bottom - 20, [int]$v)) }
         if ($null -ne $uiaHit) {
             $focusMethod = 'uia'
-            $clickX = [int]$uiaHit.x
-            $clickY = [int]$uiaHit.y
-        } else {
-            $focusMethod = 'coords'
-            $clickX = [Math]::Max($rect.Left + 20, $rect.Right - $clickOffsetX)
-            $clickY = [Math]::Max($rect.Top + 20, $rect.Bottom - $clickOffsetY)
+            $candidates.Add([pscustomobject]@{ x = (& $clampX $uiaHit.x); y = (& $clampY $uiaHit.y); method = 'uia' })
+            $candidates.Add([pscustomobject]@{ x = (& $clampX ($uiaHit.left + [int]($uiaHit.width * 0.25))); y = (& $clampY $uiaHit.y); method = 'uia' })
+            $candidates.Add([pscustomobject]@{ x = (& $clampX ($uiaHit.left + [int]($uiaHit.width * 0.75))); y = (& $clampY $uiaHit.y); method = 'uia' })
         }
-        if (-not (Test-DakUnoccluded $targetHwnd $clickX $clickY)) {
-            @{ activated = $false; sent = $false; reason = 'click_point_occluded'; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
+        $candidates.Add([pscustomobject]@{ x = (& $clampX ($rect.Right - $clickOffsetX)); y = (& $clampY ($rect.Bottom - $clickOffsetY)); method = 'coords' })
+        $candidates.Add([pscustomobject]@{ x = (& $clampX ($rect.Right - ($clickOffsetX + 100))); y = (& $clampY ($rect.Bottom - $clickOffsetY)); method = 'coords' })
+        $candidates.Add([pscustomobject]@{ x = (& $clampX ($rect.Right - ($clickOffsetX + 180))); y = (& $clampY ($rect.Bottom - $clickOffsetY)); method = 'coords' })
+        $candidates.Add([pscustomobject]@{ x = (& $clampX ($rect.Right - $clickOffsetX)); y = (& $clampY ($rect.Bottom - ($clickOffsetY + 60))); method = 'coords' })
+        $candidates.Add([pscustomobject]@{ x = (& $clampX ($rect.Right - ($clickOffsetX + 100))); y = (& $clampY ($rect.Bottom - ($clickOffsetY + 60))); method = 'coords' })
+        $probe = Find-DakUnoccludedPoint $targetHwnd $candidates
+        if ($probe.x -lt 0) {
+            @{ activated = $false; sent = $false; reason = 'click_point_occluded'; occluded_by = $probe.occluder; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
             exit 0
         }
+        $clickX = [int]$probe.x
+        $clickY = [int]$probe.y
+        if ($probe.method) { $focusMethod = [string]$probe.method }
         if ([DakWin32]::GetForegroundWindow() -ne $targetHwnd) {
             @{ activated = $false; sent = $false; reason = 'foreground_lost_before_send'; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
             exit 0
@@ -242,7 +271,7 @@ if ($focusKeys) {
         Start-Sleep -Milliseconds 60
         [DakWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
         [DakWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-        if ($null -ne $uiaHit) {
+        if ($focusMethod -eq 'uia' -and $null -ne $uiaHit) {
             try { [void]$uiaHit.element.SetFocus() } catch {}
         }
         Start-Sleep -Milliseconds 200
@@ -354,19 +383,29 @@ if ($focusKeys) {
     $rect = New-Object DakWin32+RECT
     if ([DakWin32]::GetWindowRect($targetHwnd, [ref]$rect)) {
         $uiaHit = Find-DakUiaInput $targetHwnd $rect
+        $candidates = New-Object System.Collections.Generic.List[object]
+        $winW = $rect.Right - $rect.Left
+        $clampX = { param($v) [Math]::Max($rect.Left + 20, [Math]::Min($rect.Right - 20, [int]$v)) }
+        $clampY = { param($v) [Math]::Max($rect.Top + 20, [Math]::Min($rect.Bottom - 20, [int]$v)) }
         if ($null -ne $uiaHit) {
             $focusMethod = 'uia'
-            $clickX = [int]$uiaHit.x
-            $clickY = [int]$uiaHit.y
-        } else {
-            $focusMethod = 'coords'
-            $clickX = [Math]::Max($rect.Left + 20, [Math]::Min($rect.Right - 20, $rect.Left + [int](($rect.Right - $rect.Left) * $xRatio)))
-            $clickY = [Math]::Max($rect.Top + 20, $rect.Bottom - $offsetY)
+            $candidates.Add([pscustomobject]@{ x = (& $clampX $uiaHit.x); y = (& $clampY $uiaHit.y); method = 'uia' })
+            $candidates.Add([pscustomobject]@{ x = (& $clampX ($uiaHit.left + [int]($uiaHit.width * 0.25))); y = (& $clampY $uiaHit.y); method = 'uia' })
+            $candidates.Add([pscustomobject]@{ x = (& $clampX ($uiaHit.left + [int]($uiaHit.width * 0.75))); y = (& $clampY $uiaHit.y); method = 'uia' })
         }
-        if (-not (Test-DakUnoccluded $targetHwnd $clickX $clickY)) {
-            @{ activated = $false; sent = $false; reason = 'click_point_occluded'; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
+        foreach ($dx in @(0.0, -0.12, 0.12)) {
+            $r = [Math]::Max(0.05, [Math]::Min(0.95, $xRatio + $dx))
+            $candidates.Add([pscustomobject]@{ x = (& $clampX ($rect.Left + [int]($winW * $r))); y = (& $clampY ($rect.Bottom - $offsetY)); method = 'coords' })
+        }
+        $candidates.Add([pscustomobject]@{ x = (& $clampX ($rect.Left + [int]($winW * $xRatio))); y = (& $clampY ($rect.Bottom - ($offsetY + 45))); method = 'coords' })
+        $probe = Find-DakUnoccludedPoint $targetHwnd $candidates
+        if ($probe.x -lt 0) {
+            @{ activated = $false; sent = $false; reason = 'click_point_occluded'; occluded_by = $probe.occluder; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
             exit 0
         }
+        $clickX = [int]$probe.x
+        $clickY = [int]$probe.y
+        if ($probe.method) { $focusMethod = [string]$probe.method }
         if ([DakWin32]::GetForegroundWindow() -ne $targetHwnd) {
             @{ activated = $false; sent = $false; reason = 'foreground_lost_before_send'; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
             exit 0
@@ -375,7 +414,7 @@ if ($focusKeys) {
         Start-Sleep -Milliseconds 60
         [DakWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
         [DakWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-        if ($null -ne $uiaHit) {
+        if ($focusMethod -eq 'uia' -and $null -ne $uiaHit) {
             try { [void]$uiaHit.element.SetFocus() } catch {}
         }
         Start-Sleep -Milliseconds 200
@@ -618,11 +657,13 @@ def dispatch_accept(
     reason = str(act_res.get("reason") or ("sent" if sent else "window_not_found"))
 
     if not activated:
+        occluded_by = str(act_res.get("occluded_by") or "").strip()
+        occ_suffix = f"，遮挡窗口：{occluded_by}" if occluded_by else ""
         notify_fn(
             "[dev-architect-kit] 未自动发送",
-            f"未自动发送（{reason}），已复制 /arch-loop 接单 到剪贴板（目标：{repo_name}）",
+            f"未自动发送（{reason}{occ_suffix}），已复制 /arch-loop 接单 到剪贴板（目标：{repo_name}）",
         )
-        return {
+        payload: dict[str, Any] = {
             "ok": False,
             "reason": reason,
             "slug": safe_slug,
@@ -632,6 +673,9 @@ def dispatch_accept(
             "activated": False,
             "sent": False,
         }
+        if occluded_by:
+            payload["occluded_by"] = occluded_by
+        return payload
 
     return {
         "ok": True,
@@ -703,11 +747,13 @@ def dispatch_review(
     reason = str(act_res.get("reason") or ("sent" if sent else "window_not_found"))
 
     if not activated:
+        occluded_by = str(act_res.get("occluded_by") or "").strip()
+        occ_suffix = f"，遮挡窗口：{occluded_by}" if occluded_by else ""
         notify_fn(
             "[dev-architect-kit] 未自动发送",
-            f"未自动发送（{reason}），已复制 {prompt_text} 到剪贴板",
+            f"未自动发送（{reason}{occ_suffix}），已复制 {prompt_text} 到剪贴板",
         )
-        return {
+        payload: dict[str, Any] = {
             "ok": False,
             "reason": reason,
             "slug": safe_slug,
@@ -717,6 +763,9 @@ def dispatch_review(
             "activated": False,
             "sent": False,
         }
+        if occluded_by:
+            payload["occluded_by"] = occluded_by
+        return payload
 
     return {
         "ok": True,

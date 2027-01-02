@@ -415,6 +415,63 @@ class TestTrayState(unittest.TestCase):
         self.assertEqual(status_a_file.read_text(encoding="utf-8"), before_a)
         self.assertEqual(status_b_file.read_text(encoding="utf-8"), before_b)
 
+    def test_autopilot_suppresses_self_occluding_toasts(self) -> None:
+        repo = self.ws / "AutoToastRepo"
+        repo.mkdir()
+        slug = self._write_status(repo, "IDLE", self.base_now, task_id="t-0")
+        settings_file = self.bridge_dir / ".tray_settings.json"
+        popups: list[dict[str, str]] = []
+
+        def fake_popup(title: str, message: str, launch_uri: str = "", action_label: str = "") -> bool:
+            popups.append({"title": title, "message": message, "launch_uri": launch_uri, "action_label": action_label})
+            return True
+
+        mgr = TrayStateManager(
+            settings=self.settings,
+            window_provider=lambda: [],
+            popup_sender=fake_popup,
+            enable_popups=True,
+        )
+
+        # 1. Missing settings file -> Toasts pop normally
+        mgr.tick(now=self.base_now)
+        self._write_status(repo, "TASK_READY", self.base_now + timedelta(seconds=10), task_id="t-1")
+        s1 = mgr.tick(now=self.base_now + timedelta(seconds=10))
+        self.assertEqual(len(popups), 1)
+        self.assertEqual(popups[0]["launch_uri"], f"dak://accept?slug={slug}")
+        self.assertTrue(any(e["level"] == "EVENT" for e in s1["events"]))
+
+        # 2. auto_accept=True suppresses TASK_READY and NEEDS_REVISION, while APPROVED still pops
+        settings_file.write_text(json.dumps({"auto_accept": True, "auto_review": False}), encoding="utf-8")
+        self._write_status(repo, "NEEDS_REVISION", self.base_now + timedelta(seconds=20), task_id="t-2")
+        s2 = mgr.tick(now=self.base_now + timedelta(seconds=20))
+        self.assertEqual(len(popups), 1)
+        self.assertTrue(any(e["level"] == "EVENT" and "NEEDS_REVISION" in e["message"] for e in s2["events"]))
+
+        self._write_status(repo, "TASK_READY", self.base_now + timedelta(seconds=30), task_id="t-3")
+        s3 = mgr.tick(now=self.base_now + timedelta(seconds=30))
+        self.assertEqual(len(popups), 1)
+        self.assertTrue(any(e["level"] == "EVENT" and "TASK_READY" in e["message"] for e in s3["events"]))
+
+        self._write_status(repo, "APPROVED", self.base_now + timedelta(seconds=40), task_id="t-3")
+        mgr.tick(now=self.base_now + timedelta(seconds=40))
+        self.assertEqual(len(popups), 2)
+        self.assertIn("APPROVED", popups[1]["title"])
+
+        # 3. auto_review=True suppresses READY_FOR_REVIEW while leaving EVENT log intact
+        settings_file.write_text(json.dumps({"auto_accept": False, "auto_review": True}), encoding="utf-8")
+        self._write_status(repo, "READY_FOR_REVIEW", self.base_now + timedelta(seconds=50), task_id="t-4")
+        s4 = mgr.tick(now=self.base_now + timedelta(seconds=50))
+        self.assertEqual(len(popups), 2)
+        self.assertTrue(any(e["level"] == "EVENT" and "READY_FOR_REVIEW" in e["message"] for e in s4["events"]))
+
+        # 4. Both false -> READY_FOR_REVIEW pops normally again
+        settings_file.write_text(json.dumps({"auto_accept": False, "auto_review": False}), encoding="utf-8")
+        self._write_status(repo, "READY_FOR_REVIEW", self.base_now + timedelta(seconds=60), task_id="t-5")
+        mgr.tick(now=self.base_now + timedelta(seconds=60))
+        self.assertEqual(len(popups), 3)
+        self.assertEqual(popups[2]["launch_uri"], f"dak://review?slug={slug}")
+
 
 if __name__ == "__main__":
     unittest.main()
