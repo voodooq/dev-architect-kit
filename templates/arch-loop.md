@@ -64,3 +64,7 @@ description: 零 API Key 双阶段架构闭环工作流（支持 Antigravity 内
   1. 调用 `dev-architect-kit:push_bridge_report(repo_path, summary, test_summary, task_id)` 生成脱敏验收报告，写入 `outbox/latest_report.md` 并归档到 `outbox/history/<YYYYMMDD-HHMMSS>.md`，状态自动更新为 `READY_FOR_REVIEW`；
   2. 向用户汇报报告路径与红线/测试结果，并提示用户切回 Gemini 桌面端说“审一下”；
   3. **硬性禁令**：严禁自动执行 `git push`。
+- **用户说 `/arch-loop 上报问题`（支持 MCP 离线回退）**：
+  1. 将结构化问题报告写入 `bridge/<repo_slug>/issues/latest_issue.md`（若需留存历史可同步归档 `bridge/<repo_slug>/issues/history/<YYYYMMDD-HHMMSS>.md`）；
+  2. **硬性保护**：严禁覆盖 `outbox/latest_report.md`，严禁修改或破坏已有的 `APPROVED` `status.json`；
+  3. **离线回退**：当 `dev-architect-kit` MCP 服务不可用（如重启后未挂载）时，允许直接写入上述本地文件，随后向用户汇报问题摘要与文件路径。

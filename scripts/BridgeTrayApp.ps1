@@ -7,6 +7,7 @@
 param(
     [double]$Interval = 2.0,
     [string]$BridgeDir = "",
+    [string]$EngineExe = "",
     [switch]$NoPopup
 )
 
@@ -39,6 +40,28 @@ using System.Runtime.InteropServices;
 public static class DakTrayIconUtil {
     [DllImport("user32.dll", SetLastError = true)]
     public static extern bool DestroyIcon(IntPtr hIcon);
+}
+
+public static class DakTrayIdleUtil {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LASTINPUTINFO {
+        public uint cbSize;
+        public uint dwTime;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+
+    public static double GetIdleSeconds() {
+        LASTINPUTINFO info = new LASTINPUTINFO();
+        info.cbSize = (uint)Marshal.SizeOf(typeof(LASTINPUTINFO));
+        if (!GetLastInputInfo(ref info)) {
+            return 0.0;
+        }
+        uint nowTick = unchecked((uint)Environment.TickCount);
+        uint elapsedMs = unchecked(nowTick - info.dwTime);
+        return elapsedMs / 1000.0;
+    }
 }
 "@
 
@@ -151,25 +174,457 @@ function Get-SelectedProject {
 }
 
 function Invoke-DispatchAction {
-    param([string]$Action)
-    $proj = Get-SelectedProject
-    if ($null -eq $proj) { return }
-    $slug = [string]$proj.repo_slug
-    if (-not $slug) { return }
-    $uri = "dak://$Action`?slug=$([System.Uri]::EscapeDataString($slug))"
-    $runner = if (Test-Path -LiteralPath $script:venvPythonW) { $script:venvPythonW } else { $script:venvPython }
+    param(
+        [string]$Action,
+        [string]$Slug = "",
+        [string]$RepoName = "",
+        [switch]$CopyOnly,
+        [switch]$Manual
+    )
+    if (-not $Slug) {
+        $proj = Get-SelectedProject
+        if ($null -eq $proj) { return }
+        $Slug = [string]$proj.repo_slug
+        $RepoName = [string]$proj.repo_name
+    }
+    if (-not $Slug) { return }
+    if (-not $RepoName) { $RepoName = $Slug }
+
+    $useCopyOnly = ($Action -eq "review") -and ($CopyOnly -or ($null -ne $script:chkSafeReview -and $script:chkSafeReview.Checked))
+    $uri = "dak://$Action`?slug=$([System.Uri]::EscapeDataString($Slug))"
+    $extraCopyFlag = if ($useCopyOnly) { " --copy-only" } else { "" }
+    $bridgeFlag = if ($script:bridgeDir) { " --bridge-dir `"$($script:bridgeDir)`"" } else { "" }
+
+    if ($script:hasEngineExe) {
+        $runner = $script:engineExePath
+        if ($script:engineIsPython) {
+            $cliArgs = "-u -m dev_architect_kit.tray_exe_entry --run-dispatch-click `"$uri`"$bridgeFlag$extraCopyFlag"
+        } else {
+            $cliArgs = "--run-dispatch-click `"$uri`"$bridgeFlag$extraCopyFlag"
+        }
+    } else {
+        $runner = if (Test-Path -LiteralPath $script:venvPythonW) { $script:venvPythonW } else { $script:venvPython }
+        $cliArgs = "-m dev_architect_kit.dispatch_click `"$uri`"$bridgeFlag$extraCopyFlag"
+    }
+
     try {
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $runner
-        $psi.Arguments = "-m dev_architect_kit.dispatch_click `"$uri`""
-        $psi.WorkingDirectory = $script:kitRoot
+        $psi.Arguments = $cliArgs
+        $psi.WorkingDirectory = $script:engineWorkDir
         $psi.UseShellExecute = $false
         $psi.CreateNoWindow = $true
         $psi.EnvironmentVariables["PYTHONUTF8"] = "1"
+        $psi.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8"
+        if ($script:bridgeDir) {
+            $psi.EnvironmentVariables["DEV_ARCHITECT_BRIDGE_DIR"] = $script:bridgeDir
+        }
         [void][System.Diagnostics.Process]::Start($psi)
-        Append-LogLine -Timestamp "" -Level "EVENT" -RepoName ([string]$proj.repo_name) -Message "Dispatched $uri"
+        $suffix = if ($useCopyOnly) { " (copy-only)" } else { "" }
+        Append-LogLine -Timestamp "" -Level "EVENT" -RepoName $RepoName -Message "Dispatched $uri$suffix"
     } catch {
-        Append-LogLine -Timestamp "" -Level "ERROR" -RepoName ([string]$proj.repo_name) -Message "Dispatch failed: $($_.Exception.Message)"
+        Append-LogLine -Timestamp "" -Level "ERROR" -RepoName $RepoName -Message "Dispatch failed: $($_.Exception.Message)"
+    }
+
+    if ($Manual) {
+        Reset-AutoRoundCount -Slug $Slug
+        if ($null -ne $script:lblAutoRounds) {
+            $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count 0 -MaxRounds (Get-AutoMaxRounds)
+        }
+    }
+}
+
+function Reset-PrimaryButtonStyle {
+    param([System.Windows.Forms.Button]$Button)
+    $Button.Enabled = $false
+    $Button.FlatStyle = [System.Windows.Forms.FlatStyle]::Standard
+    $Button.UseVisualStyleBackColor = $true
+    $Button.ForeColor = [System.Drawing.SystemColors]::ControlText
+    $Button.Font = $script:defaultBtnFont
+}
+
+function Set-PrimaryButtonStyle {
+    param(
+        [System.Windows.Forms.Button]$Button,
+        [System.Drawing.Color]$BackColor
+    )
+    $Button.Enabled = $true
+    $Button.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+    $Button.FlatAppearance.BorderSize = 0
+    $Button.UseVisualStyleBackColor = $false
+    $Button.BackColor = $BackColor
+    $Button.ForeColor = [System.Drawing.Color]::White
+    $Button.Font = $script:primaryBtnFont
+}
+
+function Update-ActionButtonsState {
+    if ($null -eq $script:btnAccept) { return }
+    $proj = Get-SelectedProject
+    if ($null -eq $proj) {
+        Reset-PrimaryButtonStyle -Button $script:btnAccept
+        Reset-PrimaryButtonStyle -Button $script:btnReview
+        $script:btnOpenReport.Enabled = $false
+        $script:btnOpenFolder.Enabled = $false
+        $script:btnToggleOffline.Enabled = $false
+        $script:btnToggleOffline.Text = "Toggle Offline"
+        return
+    }
+
+    $state = [string]$proj.bridge_state
+    if ($state -eq "TASK_READY" -or $state -eq "NEEDS_REVISION") {
+        Set-PrimaryButtonStyle -Button $script:btnAccept -BackColor ([System.Drawing.Color]::FromArgb(230, 126, 34))
+        Reset-PrimaryButtonStyle -Button $script:btnReview
+    } elseif ($state -eq "READY_FOR_REVIEW") {
+        Reset-PrimaryButtonStyle -Button $script:btnAccept
+        Set-PrimaryButtonStyle -Button $script:btnReview -BackColor ([System.Drawing.Color]::FromArgb(37, 99, 235))
+    } else {
+        Reset-PrimaryButtonStyle -Button $script:btnAccept
+        Reset-PrimaryButtonStyle -Button $script:btnReview
+    }
+
+    $script:btnOpenReport.Enabled = [bool]($proj.report_path -and (Test-Path -LiteralPath ([string]$proj.report_path)))
+    $script:btnOpenFolder.Enabled = [bool]($proj.repo_path -and (Test-Path -LiteralPath ([string]$proj.repo_path)))
+    $script:btnToggleOffline.Enabled = $true
+    $script:btnToggleOffline.Text = if ([bool]$proj.manually_offline) { "Bring Online" } else { "Mark Offline" }
+}
+
+function Update-TrayQuickActions {
+    param([object[]]$Projects)
+    if ($null -eq $script:trayMenu) { return }
+
+    $pendingItems = New-Object System.Collections.Generic.List[object]
+    $sigParts = New-Object System.Collections.Generic.List[string]
+    foreach ($proj in $Projects) {
+        $state = [string]$proj.bridge_state
+        $slug = [string]$proj.repo_slug
+        $repoName = [string]$proj.repo_name
+        if (-not $slug) { continue }
+        if ($state -eq "TASK_READY" -or $state -eq "NEEDS_REVISION") {
+            $pendingItems.Add([pscustomobject]@{
+                Action = "accept"
+                Slug = $slug
+                RepoName = $repoName
+                Label = "Accept: $repoName"
+            })
+            $sigParts.Add("accept|$slug|$repoName")
+        } elseif ($state -eq "READY_FOR_REVIEW") {
+            $pendingItems.Add([pscustomobject]@{
+                Action = "review"
+                Slug = $slug
+                RepoName = $repoName
+                Label = "Review: $repoName"
+            })
+            $sigParts.Add("review|$slug|$repoName")
+        }
+    }
+
+    $signature = $sigParts -join ";"
+    if ($signature -eq $script:lastQuickActionsSignature) {
+        return
+    }
+    $script:lastQuickActionsSignature = $signature
+
+    foreach ($oldItem in $script:dynamicMenuItems) {
+        [void]$script:trayMenu.Items.Remove($oldItem)
+        try { $oldItem.Dispose() } catch {}
+    }
+    $script:dynamicMenuItems.Clear()
+
+    if ($pendingItems.Count -eq 0) {
+        return
+    }
+
+    $insertIndex = 0
+    foreach ($entry in $pendingItems) {
+        $mi = New-Object System.Windows.Forms.ToolStripMenuItem($entry.Label)
+        $mi.Tag = $entry
+        # Read metadata from $sender.Tag to avoid loop-variable closure bugs in PowerShell 5.1.
+        $mi.Add_Click({
+            param($sender, $e)
+            $meta = $sender.Tag
+            if ($null -ne $meta) {
+                Invoke-DispatchAction -Action ([string]$meta.Action) -Slug ([string]$meta.Slug) -RepoName ([string]$meta.RepoName) -Manual
+            }
+        })
+        $script:trayMenu.Items.Insert($insertIndex, $mi)
+        $script:dynamicMenuItems.Add($mi)
+        $insertIndex++
+    }
+
+    $sep = New-Object System.Windows.Forms.ToolStripSeparator
+    $script:trayMenu.Items.Insert($insertIndex, $sep)
+    $script:dynamicMenuItems.Add($sep)
+}
+
+function Get-LockedReviewSlug {
+    if ($null -eq $script:cmbLockProject -or $script:cmbLockProject.SelectedIndex -le 0) {
+        return ""
+    }
+    $idx = $script:cmbLockProject.SelectedIndex
+    if ($idx -lt $script:lockComboSlugs.Count) {
+        return [string]$script:lockComboSlugs[$idx]
+    }
+    return ""
+}
+
+function Update-LockProjectOptions {
+    param([object[]]$Projects)
+    if ($null -eq $script:cmbLockProject) { return }
+
+    $nameCounts = @{}
+    $entries = New-Object System.Collections.Generic.List[object]
+    $sigParts = New-Object System.Collections.Generic.List[string]
+
+    foreach ($proj in $Projects) {
+        $slug = [string]$proj.repo_slug
+        $repoName = [string]$proj.repo_name
+        if (-not $slug) { continue }
+        if (-not $repoName) { $repoName = $slug }
+        if ($nameCounts.ContainsKey($repoName)) {
+            $nameCounts[$repoName] = [int]$nameCounts[$repoName] + 1
+        } else {
+            $nameCounts[$repoName] = 1
+        }
+        $entries.Add([pscustomobject]@{ Slug = $slug; RepoName = $repoName })
+        $sigParts.Add("$slug|$repoName")
+    }
+
+    $sig = $sigParts -join ";"
+    if ($sig -eq $script:lastLockSignature) {
+        return
+    }
+    $script:lastLockSignature = $sig
+    $prevSlug = Get-LockedReviewSlug
+
+    $script:cmbLockProject.BeginUpdate()
+    try {
+        $script:cmbLockProject.Items.Clear()
+        $script:lockComboSlugs.Clear()
+        [void]$script:cmbLockProject.Items.Add("(None)")
+        $script:lockComboSlugs.Add("")
+
+        $restoreIndex = 0
+        foreach ($entry in $entries) {
+            $label = if ([int]$nameCounts[$entry.RepoName] -gt 1) {
+                $tail = if ($entry.Slug.Length -gt 8) { $entry.Slug.Substring($entry.Slug.Length - 8) } else { $entry.Slug }
+                "$($entry.RepoName) ($tail)"
+            } else {
+                $entry.RepoName
+            }
+            $newIdx = $script:cmbLockProject.Items.Add($label)
+            $script:lockComboSlugs.Add([string]$entry.Slug)
+            if ($prevSlug -and $entry.Slug -eq $prevSlug) {
+                $restoreIndex = $newIdx
+            }
+        }
+        $script:cmbLockProject.SelectedIndex = $restoreIndex
+    } finally {
+        $script:cmbLockProject.EndUpdate()
+    }
+}
+
+function Pause-AutoDispatch {
+    param(
+        [string]$Reason = "Paused by user",
+        [switch]$Alert,
+        [string]$LabelSuffix = ""
+    )
+    if ($null -ne $script:chkAutoAccept) { $script:chkAutoAccept.Checked = $false }
+    if ($null -ne $script:chkAutoReview) { $script:chkAutoReview.Checked = $false }
+    $script:autoQueue.Clear()
+    $script:autoWaitLoggedKeys.Clear()
+    if ($LabelSuffix -and $null -ne $script:lblAutoRounds) {
+        $script:lblAutoRounds.Text = $LabelSuffix
+    }
+    $level = if ($Alert) { "WARN" } else { "EVENT" }
+    Append-LogLine -Timestamp "" -Level $level -RepoName "AUTO" -Message "[AUTO] $Reason"
+    if ($Alert -and $null -ne $script:notifyIcon) {
+        $script:notifyIcon.ShowBalloonTip(
+            4000,
+            "dev-architect-kit Auto-Dispatch Halted",
+            $Reason,
+            [System.Windows.Forms.ToolTipIcon]::Warning
+        )
+    }
+}
+
+function Get-AutoMaxRounds {
+    if ($null -eq $script:cmbAutoLimit) { return 3 }
+    $selected = [string]$script:cmbAutoLimit.SelectedItem
+    if ($selected -eq "Unlimited") {
+        return 0
+    }
+    $parsed = 3
+    if ([int]::TryParse($selected, [ref]$parsed) -and $parsed -gt 0) {
+        return $parsed
+    }
+    return 3
+}
+
+function Reset-AutoRoundCount {
+    param([string]$Slug = "")
+    if ($Slug) {
+        $prefix = "$Slug|"
+        $keysToRemove = @($script:autoRoundCounts.Keys | Where-Object { ([string]$_).StartsWith($prefix) })
+        foreach ($key in $keysToRemove) {
+            $script:autoRoundCounts.Remove($key)
+        }
+    } else {
+        $script:autoRoundCounts.Clear()
+    }
+    $script:lastAutoRoundCount = 0
+}
+
+function Format-AutoRoundsLabel {
+    param(
+        [int]$Count,
+        [int]$MaxRounds,
+        [string]$Suffix = ""
+    )
+    $limitText = if ($MaxRounds -le 0) { "inf" } else { [string]$MaxRounds }
+    if ($Suffix) {
+        return "Auto: $Count/$limitText ($Suffix)"
+    }
+    return "Auto: $Count/$limitText"
+}
+
+function Queue-AutoDispatchCandidates {
+    param([object[]]$Projects)
+    $lockedSlug = Get-LockedReviewSlug
+    $autoAcceptOn = ($null -ne $script:chkAutoAccept -and $script:chkAutoAccept.Checked)
+    $autoReviewOn = ($null -ne $script:chkAutoReview -and $script:chkAutoReview.Checked)
+    $maxRounds = Get-AutoMaxRounds
+
+    foreach ($proj in $Projects) {
+        $slug = [string]$proj.repo_slug
+        if (-not $slug) { continue }
+        $repoName = [string]$proj.repo_name
+        if (-not $repoName) { $repoName = $slug }
+        $state = [string]$proj.bridge_state
+        $taskId = [string]$proj.task_id
+        $updatedAt = [string]$proj.updated_at
+
+        $action = ""
+        if ($state -eq "TASK_READY" -or $state -eq "NEEDS_REVISION") {
+            $action = "accept"
+        } elseif ($state -eq "READY_FOR_REVIEW") {
+            $action = "review"
+        } else {
+            continue
+        }
+
+        $fp = "$slug|$taskId|$state|$updatedAt"
+        if (-not $script:autoBaselineDone) {
+            [void]$script:autoDispatchedFingerprints.Add($fp)
+            continue
+        }
+        if ($script:autoDispatchedFingerprints.Contains($fp)) {
+            continue
+        }
+
+        # Mark seen while disabled so checking a toggle later never replays stale backlog tasks.
+        if ($action -eq "accept" -and -not $autoAcceptOn) {
+            [void]$script:autoDispatchedFingerprints.Add($fp)
+            continue
+        }
+        if ($action -eq "review" -and -not $autoReviewOn) {
+            [void]$script:autoDispatchedFingerprints.Add($fp)
+            continue
+        }
+
+        if ($action -eq "review" -and (-not $lockedSlug -or $slug -ne $lockedSlug)) {
+            [void]$script:autoDispatchedFingerprints.Add($fp)
+            Append-LogLine -Timestamp "" -Level "EVENT" -RepoName $repoName -Message "[AUTO] Skipped READY_FOR_REVIEW (not locked project)"
+            continue
+        }
+
+        $roundKey = "$slug|$taskId"
+        $used = if ($script:autoRoundCounts.ContainsKey($roundKey)) { [int]$script:autoRoundCounts[$roundKey] } else { 0 }
+        if ($maxRounds -gt 0 -and $used -ge $maxRounds) {
+            [void]$script:autoDispatchedFingerprints.Add($fp)
+            $script:autoRoundCounts[$roundKey] = 0
+            $script:lastAutoRoundCount = 0
+            Pause-AutoDispatch `
+                -Reason "Circuit breaker reached ($used/$maxRounds) for $repoName ($taskId). Counter reset to 0." `
+                -Alert `
+                -LabelSuffix (Format-AutoRoundsLabel -Count 0 -MaxRounds $maxRounds -Suffix "PAUSED")
+            return
+        }
+
+        [void]$script:autoDispatchedFingerprints.Add($fp)
+        $script:autoQueue.Add([pscustomobject]@{
+            Action = $action
+            Slug = $slug
+            RepoName = $repoName
+            TaskId = $taskId
+            Fingerprint = $fp
+            RoundKey = $roundKey
+        })
+    }
+
+    $script:autoBaselineDone = $true
+}
+
+function Process-AutoDispatchQueue {
+    if ($script:autoQueue.Count -eq 0) { return }
+
+    $item = $script:autoQueue[0]
+    $autoAcceptOn = ($null -ne $script:chkAutoAccept -and $script:chkAutoAccept.Checked)
+    $autoReviewOn = ($null -ne $script:chkAutoReview -and $script:chkAutoReview.Checked)
+
+    if ($item.Action -eq "accept" -and -not $autoAcceptOn) {
+        $script:autoQueue.RemoveAt(0)
+        return
+    }
+    if ($item.Action -eq "review") {
+        $lockedSlug = Get-LockedReviewSlug
+        if (-not $autoReviewOn -or -not $lockedSlug -or $item.Slug -ne $lockedSlug) {
+            $script:autoQueue.RemoveAt(0)
+            return
+        }
+    }
+
+    $idleSec = [DakTrayIdleUtil]::GetIdleSeconds()
+    if ($idleSec -lt $script:autoIdleThresholdSeconds) {
+        if (-not $script:autoWaitLoggedKeys.Contains($item.Fingerprint)) {
+            [void]$script:autoWaitLoggedKeys.Add($item.Fingerprint)
+            $rounded = [Math]::Round($idleSec, 1)
+            Append-LogLine -Timestamp "" -Level "EVENT" -RepoName $item.RepoName -Message "[AUTO] Waiting for 5s idle... (current=${rounded}s)"
+        }
+        return
+    }
+
+    $script:autoQueue.RemoveAt(0)
+    $script:autoWaitLoggedKeys.Remove($item.Fingerprint) | Out-Null
+
+    $maxRounds = Get-AutoMaxRounds
+    $roundKey = [string]$item.RoundKey
+    $used = if ($script:autoRoundCounts.ContainsKey($roundKey)) { [int]$script:autoRoundCounts[$roundKey] } else { 0 }
+    if ($maxRounds -gt 0 -and $used -ge $maxRounds) {
+        $script:autoRoundCounts[$roundKey] = 0
+        $script:lastAutoRoundCount = 0
+        Pause-AutoDispatch `
+            -Reason "Circuit breaker reached ($used/$maxRounds) for $($item.RepoName) ($($item.TaskId)). Counter reset to 0." `
+            -Alert `
+            -LabelSuffix (Format-AutoRoundsLabel -Count 0 -MaxRounds $maxRounds -Suffix "PAUSED")
+        return
+    }
+
+    $newCount = $used + 1
+    $script:autoRoundCounts[$roundKey] = $newCount
+    $script:lastAutoRoundCount = $newCount
+    $limitText = if ($maxRounds -le 0) { "inf" } else { [string]$maxRounds }
+    $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count $newCount -MaxRounds $maxRounds
+    Invoke-DispatchAction -Action ([string]$item.Action) -Slug ([string]$item.Slug) -RepoName ([string]$item.RepoName)
+    Append-LogLine -Timestamp "" -Level "EVENT" -RepoName $item.RepoName -Message "[AUTO] Auto-dispatched $($item.Action) ($newCount/$limitText)"
+
+    if ($maxRounds -gt 0 -and $newCount -ge $maxRounds) {
+        $script:autoRoundCounts[$roundKey] = 0
+        $script:lastAutoRoundCount = 0
+        Pause-AutoDispatch `
+            -Reason "Reached auto round limit ($newCount/$maxRounds) for $($item.RepoName) ($($item.TaskId)). Auto-dispatch paused and counter reset to 0." `
+            -Alert `
+            -LabelSuffix (Format-AutoRoundsLabel -Count 0 -MaxRounds $maxRounds -Suffix "PAUSED")
     }
 }
 
@@ -370,26 +825,109 @@ function Update-TraySnapshot {
     } finally {
         $script:listView.EndUpdate()
     }
+
+    Update-ActionButtonsState
+    Update-TrayQuickActions -Projects @($snap.projects)
+    Update-LockProjectOptions -Projects @($snap.projects)
+    if (-not $SkipEvents) {
+        Queue-AutoDispatchCandidates -Projects @($snap.projects)
+    }
 }
 
 $script:isExiting = $false
-$script:scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$script:selfScriptPath = $MyInvocation.MyCommand.Path
+$script:scriptDir = Split-Path -Parent $script:selfScriptPath
 $script:kitRoot = Split-Path -Parent $script:scriptDir
 $script:venvPython = Join-Path $script:kitRoot ".venv\Scripts\python.exe"
 $script:venvPythonW = Join-Path $script:kitRoot ".venv\Scripts\pythonw.exe"
+$script:hasEngineExe = $false
+$script:engineExePath = ""
+$script:engineIsPython = $false
+if ($EngineExe -and $EngineExe.Trim() -and (Test-Path -LiteralPath $EngineExe.Trim())) {
+    $script:hasEngineExe = $true
+    $script:engineExePath = (Resolve-Path -LiteralPath $EngineExe.Trim()).Path
+    $engineBase = [System.IO.Path]::GetFileName($script:engineExePath).ToLowerInvariant()
+    $script:engineIsPython = ($engineBase -eq "python.exe" -or $engineBase -eq "pythonw.exe")
+}
+$script:engineWorkDir = if ($script:hasEngineExe) {
+    Split-Path -Parent $script:engineExePath
+} else {
+    $script:kitRoot
+}
+$script:defaultBridgeDir = Join-Path $script:kitRoot "bridge"
 $script:bridgeDir = if ($BridgeDir -and $BridgeDir.Trim()) {
     $BridgeDir.Trim()
 } else {
-    Join-Path $script:kitRoot "bridge"
+    $script:defaultBridgeDir
 }
+$script:runRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$script:runValueName = "DevArchitectBridgeTray"
 $script:projectsBySlug = @{}
 $script:lastSnapshotLine = ""
+$script:dynamicMenuItems = New-Object System.Collections.Generic.List[System.Windows.Forms.ToolStripItem]
+$script:lastQuickActionsSignature = ""
+$script:lockComboSlugs = New-Object System.Collections.Generic.List[string]
+$script:lastLockSignature = ""
+$script:autoBaselineDone = $false
+$script:autoDispatchedFingerprints = New-Object 'System.Collections.Generic.HashSet[string]'
+$script:autoRoundCounts = @{}
+$script:lastAutoRoundCount = 0
+$script:autoQueue = New-Object System.Collections.Generic.List[object]
+$script:autoWaitLoggedKeys = New-Object 'System.Collections.Generic.HashSet[string]'
+$script:autoIdleThresholdSeconds = 5.0
 $script:engineProc = $null
 $script:stdoutTask = $null
 $script:stderrTask = $null
 $script:engineExitLogged = $false
 
-if (-not (Test-Path -LiteralPath $script:venvPython)) {
+function Test-WindowsStartupEnabled {
+    try {
+        $prop = Get-ItemProperty -LiteralPath $script:runRegPath -Name $script:runValueName -ErrorAction SilentlyContinue
+        return ($null -ne $prop -and [bool]([string]$prop.($script:runValueName)).Trim())
+    } catch {
+        return $false
+    }
+}
+
+function Get-WindowsStartupCommand {
+    if ($script:hasEngineExe -and -not $script:engineIsPython) {
+        $cmd = "`"$($script:engineExePath)`""
+        if ($BridgeDir -and $BridgeDir.Trim()) {
+            $cmd += " --bridge-dir `"$($script:bridgeDir)`""
+        }
+        return $cmd
+    }
+    $cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$($script:selfScriptPath)`""
+    if ($BridgeDir -and $BridgeDir.Trim() -and ($script:bridgeDir -ne $script:defaultBridgeDir)) {
+        $cmd += " -BridgeDir `"$($script:bridgeDir)`""
+    }
+    return $cmd
+}
+
+function Toggle-WindowsStartup {
+    param([System.Windows.Forms.ToolStripMenuItem]$MenuItem)
+    $enabled = Test-WindowsStartupEnabled
+    try {
+        if ($enabled) {
+            Remove-ItemProperty -LiteralPath $script:runRegPath -Name $script:runValueName -ErrorAction Stop
+            if ($null -ne $MenuItem) { $MenuItem.Checked = $false }
+            Append-LogLine -Timestamp "" -Level "EVENT" -RepoName "STARTUP" -Message "[STARTUP] Disabled Windows startup"
+        } else {
+            if (-not (Test-Path -LiteralPath $script:runRegPath)) {
+                [void](New-Item -Path $script:runRegPath -Force)
+            }
+            $startupCmd = Get-WindowsStartupCommand
+            Set-ItemProperty -LiteralPath $script:runRegPath -Name $script:runValueName -Value $startupCmd -Type String -ErrorAction Stop
+            if ($null -ne $MenuItem) { $MenuItem.Checked = $true }
+            Append-LogLine -Timestamp "" -Level "EVENT" -RepoName "STARTUP" -Message "[STARTUP] Enabled Windows startup"
+        }
+    } catch {
+        if ($null -ne $MenuItem) { $MenuItem.Checked = Test-WindowsStartupEnabled }
+        Append-LogLine -Timestamp "" -Level "ERROR" -RepoName "STARTUP" -Message "[STARTUP] Failed to update startup entry: $($_.Exception.Message)"
+    }
+}
+
+if (-not $script:hasEngineExe -and -not (Test-Path -LiteralPath $script:venvPython)) {
     [void][System.Windows.Forms.MessageBox]::Show(
         "Virtualenv Python not found at $($script:venvPython). Run scripts\setup.ps1 first.",
         "dev-architect-kit",
@@ -413,38 +951,126 @@ $script:form.MinimumSize = New-Object System.Drawing.Size(760, 480)
 $script:form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
 $script:form.Icon = $script:iconGreen.Icon
 
-# Top bar
+# Top bar (three compact rows so counts, view options, and auto-dispatch controls never overlap)
 $topPanel = New-Object System.Windows.Forms.Panel
 $topPanel.Dock = [System.Windows.Forms.DockStyle]::Top
-$topPanel.Height = 40
-$topPanel.Padding = New-Object System.Windows.Forms.Padding(10, 8, 10, 4)
+$topPanel.Height = 96
+$topPanel.Padding = New-Object System.Windows.Forms.Padding(10, 6, 10, 4)
 
 $script:lblCounts = New-Object System.Windows.Forms.Label
 $script:lblCounts.Text = "Starting tray engine..."
 $script:lblCounts.AutoSize = $true
 $script:lblCounts.Font = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
-$script:lblCounts.Location = New-Object System.Drawing.Point(10, 10)
+$script:lblCounts.Location = New-Object System.Drawing.Point(10, 8)
 $topPanel.Controls.Add($script:lblCounts)
 
-$script:chkPause = New-Object System.Windows.Forms.CheckBox
-$script:chkPause.Text = "Pause Refresh"
-$script:chkPause.AutoSize = $true
-$script:chkPause.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
-$script:chkPause.Location = New-Object System.Drawing.Point(790, 10)
-$topPanel.Controls.Add($script:chkPause)
+$topChecksBar = New-Object System.Windows.Forms.FlowLayoutPanel
+$topChecksBar.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
+$topChecksBar.WrapContents = $false
+$topChecksBar.AutoSize = $true
+$topChecksBar.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+$topChecksBar.Size = New-Object System.Drawing.Size(0, 0)
+$topChecksBar.Location = New-Object System.Drawing.Point(10, 32)
+
+$script:chkSafeReview = New-Object System.Windows.Forms.CheckBox
+$script:chkSafeReview.Text = "Safe Review (Copy Only)"
+$script:chkSafeReview.AutoSize = $true
+$script:chkSafeReview.Checked = $false
+$script:chkSafeReview.Margin = New-Object System.Windows.Forms.Padding(0, 0, 16, 0)
 
 $script:chkShowOffline = New-Object System.Windows.Forms.CheckBox
 $script:chkShowOffline.Text = "Show Offline"
 $script:chkShowOffline.AutoSize = $true
 $script:chkShowOffline.Checked = $true
-$script:chkShowOffline.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
-$script:chkShowOffline.Location = New-Object System.Drawing.Point(680, 10)
+$script:chkShowOffline.Margin = New-Object System.Windows.Forms.Padding(0, 0, 16, 0)
 $script:chkShowOffline.Add_CheckedChanged({
     if ($script:lastSnapshotLine) {
         Update-TraySnapshot -JsonLine $script:lastSnapshotLine -SkipEvents
     }
 })
-$topPanel.Controls.Add($script:chkShowOffline)
+
+$script:chkPause = New-Object System.Windows.Forms.CheckBox
+$script:chkPause.Text = "Pause Refresh"
+$script:chkPause.AutoSize = $true
+$script:chkPause.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 0)
+
+$topChecksBar.Controls.AddRange(@($script:chkSafeReview, $script:chkShowOffline, $script:chkPause))
+$topPanel.Controls.Add($topChecksBar)
+
+$topAutoBar = New-Object System.Windows.Forms.FlowLayoutPanel
+$topAutoBar.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
+$topAutoBar.WrapContents = $false
+$topAutoBar.AutoSize = $true
+$topAutoBar.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+$topAutoBar.Size = New-Object System.Drawing.Size(0, 0)
+$topAutoBar.Location = New-Object System.Drawing.Point(10, 60)
+
+$script:chkAutoAccept = New-Object System.Windows.Forms.CheckBox
+$script:chkAutoAccept.Text = "Auto-Accept"
+$script:chkAutoAccept.AutoSize = $true
+$script:chkAutoAccept.Checked = $false
+$script:chkAutoAccept.Margin = New-Object System.Windows.Forms.Padding(0, 3, 14, 0)
+$script:chkAutoAccept.Add_CheckedChanged({
+    if ($script:chkAutoAccept.Checked -and $null -ne $script:lblAutoRounds) {
+        $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count $script:lastAutoRoundCount -MaxRounds (Get-AutoMaxRounds)
+    }
+})
+
+$script:chkAutoReview = New-Object System.Windows.Forms.CheckBox
+$script:chkAutoReview.Text = "Auto-Review"
+$script:chkAutoReview.AutoSize = $true
+$script:chkAutoReview.Checked = $false
+$script:chkAutoReview.Margin = New-Object System.Windows.Forms.Padding(0, 3, 14, 0)
+$script:chkAutoReview.Add_CheckedChanged({
+    if ($script:chkAutoReview.Checked) {
+        if ($null -ne $script:lblAutoRounds) {
+            $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count $script:lastAutoRoundCount -MaxRounds (Get-AutoMaxRounds)
+        }
+        if (-not (Get-LockedReviewSlug)) {
+            Append-LogLine -Timestamp "" -Level "WARN" -RepoName "AUTO" -Message "[AUTO] Select a Lock project for Auto-Review to avoid cross-session sends."
+        }
+    }
+})
+
+$lblLock = New-Object System.Windows.Forms.Label
+$lblLock.Text = "Lock:"
+$lblLock.AutoSize = $true
+$lblLock.Margin = New-Object System.Windows.Forms.Padding(0, 4, 4, 0)
+
+$script:cmbLockProject = New-Object System.Windows.Forms.ComboBox
+$script:cmbLockProject.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+$script:cmbLockProject.Width = 190
+$script:cmbLockProject.Margin = New-Object System.Windows.Forms.Padding(0, 0, 14, 0)
+[void]$script:cmbLockProject.Items.Add("(None)")
+$script:lockComboSlugs.Add("")
+$script:cmbLockProject.SelectedIndex = 0
+
+$lblLimit = New-Object System.Windows.Forms.Label
+$lblLimit.Text = "Limit:"
+$lblLimit.AutoSize = $true
+$lblLimit.Margin = New-Object System.Windows.Forms.Padding(0, 4, 4, 0)
+
+$script:cmbAutoLimit = New-Object System.Windows.Forms.ComboBox
+$script:cmbAutoLimit.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+$script:cmbAutoLimit.Width = 85
+$script:cmbAutoLimit.Margin = New-Object System.Windows.Forms.Padding(0, 0, 14, 0)
+[void]$script:cmbAutoLimit.Items.AddRange(@("3", "6", "10", "Unlimited"))
+$script:cmbAutoLimit.SelectedIndex = 0
+$script:cmbAutoLimit.Add_SelectedIndexChanged({
+    if ($null -ne $script:lblAutoRounds) {
+        $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count $script:lastAutoRoundCount -MaxRounds (Get-AutoMaxRounds)
+    }
+})
+
+$script:lblAutoRounds = New-Object System.Windows.Forms.Label
+$script:lblAutoRounds.Text = "Auto: 0/3"
+$script:lblAutoRounds.AutoSize = $true
+$script:lblAutoRounds.ForeColor = [System.Drawing.Color]::DimGray
+$script:lblAutoRounds.Margin = New-Object System.Windows.Forms.Padding(0, 4, 0, 0)
+
+$topAutoBar.Controls.AddRange(@($script:chkAutoAccept, $script:chkAutoReview, $lblLock, $script:cmbLockProject, $lblLimit, $script:cmbAutoLimit, $script:lblAutoRounds))
+$topPanel.Controls.Add($topAutoBar)
+$topAutoBar.BringToFront()
 
 # SplitContainer for Project List (top) and Event Log (bottom)
 $split = New-Object System.Windows.Forms.SplitContainer
@@ -458,42 +1084,45 @@ $upperActionBar.Dock = [System.Windows.Forms.DockStyle]::Bottom
 $upperActionBar.Height = 38
 $upperActionBar.Padding = New-Object System.Windows.Forms.Padding(8, 5, 8, 4)
 
-$btnAccept = New-Object System.Windows.Forms.Button
-$btnAccept.Text = "Accept Task"
-$btnAccept.Width = 100
-$btnAccept.Add_Click({ Invoke-DispatchAction -Action "accept" })
+$script:btnAccept = New-Object System.Windows.Forms.Button
+$script:btnAccept.Text = "Accept Task"
+$script:btnAccept.Width = 105
+$script:btnAccept.Add_Click({ Invoke-DispatchAction -Action "accept" -Manual })
 
-$btnReview = New-Object System.Windows.Forms.Button
-$btnReview.Text = "Review Report"
-$btnReview.Width = 110
-$btnReview.Add_Click({ Invoke-DispatchAction -Action "review" })
+$script:defaultBtnFont = $script:btnAccept.Font
+$script:primaryBtnFont = New-Object System.Drawing.Font($script:defaultBtnFont, [System.Drawing.FontStyle]::Bold)
 
-$btnOpenReport = New-Object System.Windows.Forms.Button
-$btnOpenReport.Text = "Open Report"
-$btnOpenReport.Width = 100
-$btnOpenReport.Add_Click({
+$script:btnReview = New-Object System.Windows.Forms.Button
+$script:btnReview.Text = "Review Report"
+$script:btnReview.Width = 115
+$script:btnReview.Add_Click({ Invoke-DispatchAction -Action "review" -Manual })
+
+$script:btnOpenReport = New-Object System.Windows.Forms.Button
+$script:btnOpenReport.Text = "Open Report"
+$script:btnOpenReport.Width = 100
+$script:btnOpenReport.Add_Click({
     $proj = Get-SelectedProject
     if ($null -ne $proj -and $proj.report_path -and (Test-Path -LiteralPath ([string]$proj.report_path))) {
         Start-Process -FilePath ([string]$proj.report_path)
     }
 })
 
-$btnOpenFolder = New-Object System.Windows.Forms.Button
-$btnOpenFolder.Text = "Open Folder"
-$btnOpenFolder.Width = 100
-$btnOpenFolder.Add_Click({
+$script:btnOpenFolder = New-Object System.Windows.Forms.Button
+$script:btnOpenFolder.Text = "Open Folder"
+$script:btnOpenFolder.Width = 100
+$script:btnOpenFolder.Add_Click({
     $proj = Get-SelectedProject
     if ($null -ne $proj -and $proj.repo_path -and (Test-Path -LiteralPath ([string]$proj.repo_path))) {
         Start-Process -FilePath "explorer.exe" -ArgumentList "`"$([string]$proj.repo_path)`""
     }
 })
 
-$btnToggleOffline = New-Object System.Windows.Forms.Button
-$btnToggleOffline.Text = "Toggle Offline"
-$btnToggleOffline.Width = 110
-$btnToggleOffline.Add_Click({ Toggle-SelectedOffline })
+$script:btnToggleOffline = New-Object System.Windows.Forms.Button
+$script:btnToggleOffline.Text = "Toggle Offline"
+$script:btnToggleOffline.Width = 110
+$script:btnToggleOffline.Add_Click({ Toggle-SelectedOffline })
 
-$upperActionBar.Controls.AddRange(@($btnAccept, $btnReview, $btnOpenReport, $btnOpenFolder, $btnToggleOffline))
+$upperActionBar.Controls.AddRange(@($script:btnAccept, $script:btnReview, $script:btnOpenReport, $script:btnOpenFolder, $script:btnToggleOffline))
 
 $script:listView = New-Object System.Windows.Forms.ListView
 $script:listView.Dock = [System.Windows.Forms.DockStyle]::Fill
@@ -502,6 +1131,17 @@ $script:listView.GridLines = $true
 $script:listView.FullRowSelect = $true
 $script:listView.MultiSelect = $false
 $script:listView.HideSelection = $false
+$script:listView.Add_SelectedIndexChanged({ Update-ActionButtonsState })
+$script:listView.Add_DoubleClick({
+    $proj = Get-SelectedProject
+    if ($null -eq $proj) { return }
+    $state = [string]$proj.bridge_state
+    if ($state -eq "TASK_READY" -or $state -eq "NEEDS_REVISION") {
+        Invoke-DispatchAction -Action "accept" -Manual
+    } elseif ($state -eq "READY_FOR_REVIEW") {
+        Invoke-DispatchAction -Action "review" -Manual
+    }
+})
 
 [void]$script:listView.Columns.Add("Presence", 80)
 [void]$script:listView.Columns.Add("Project", 180)
@@ -549,6 +1189,7 @@ $split.Panel2.Controls.Add($logActionBar)
 
 $script:form.Controls.Add($split)
 $script:form.Controls.Add($topPanel)
+Update-ActionButtonsState
 
 function Toggle-MonitorWindow {
     if ($script:form.Visible) {
@@ -579,6 +1220,15 @@ function Stop-EngineAndExit {
         $script:notifyIcon.Visible = $false
         $script:notifyIcon.Dispose()
     }
+    if ($null -ne $script:dynamicMenuItems) {
+        foreach ($oldItem in $script:dynamicMenuItems) {
+            try { $oldItem.Dispose() } catch {}
+        }
+        $script:dynamicMenuItems.Clear()
+    }
+    if ($null -ne $script:primaryBtnFont) {
+        try { $script:primaryBtnFont.Dispose() } catch {}
+    }
     Dispose-StatusIcon $script:iconGreen
     Dispose-StatusIcon $script:iconBlue
     Dispose-StatusIcon $script:iconOrange
@@ -595,16 +1245,16 @@ $script:form.Add_FormClosing({
 })
 
 # Build System Tray ContextMenuStrip & NotifyIcon
-$menu = New-Object System.Windows.Forms.ContextMenuStrip
+$script:trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
 
-$miOpen = $menu.Items.Add("Open Monitor")
+$miOpen = $script:trayMenu.Items.Add("Open Monitor")
 $miOpen.Add_Click({
     $script:form.Show()
     $script:form.WindowState = [System.Windows.Forms.FormWindowState]::Normal
     $script:form.Activate()
 })
 
-$miBridge = $menu.Items.Add("Open Bridge Folder")
+$miBridge = $script:trayMenu.Items.Add("Open Bridge Folder")
 $miBridge.Add_Click({
     if (-not (Test-Path -LiteralPath $script:bridgeDir)) {
         [void](New-Item -ItemType Directory -Path $script:bridgeDir -Force)
@@ -612,29 +1262,53 @@ $miBridge.Add_Click({
     Start-Process -FilePath "explorer.exe" -ArgumentList "`"$($script:bridgeDir)`""
 })
 
-[void]$menu.Items.Add("-")
+$miPauseAuto = $script:trayMenu.Items.Add("Pause Auto")
+$miPauseAuto.Add_Click({
+    Pause-AutoDispatch -Reason "Auto-dispatch paused from tray menu."
+})
 
-$miReg = $menu.Items.Add("Register dak:// Protocol")
+[void]$script:trayMenu.Items.Add("-")
+
+$miReg = $script:trayMenu.Items.Add("Register dak:// Protocol")
 $miReg.Add_Click({ Invoke-ProtocolScript })
 
-$miUnreg = $menu.Items.Add("Unregister dak:// Protocol")
+$miUnreg = $script:trayMenu.Items.Add("Unregister dak:// Protocol")
 $miUnreg.Add_Click({ Invoke-ProtocolScript -Unregister })
 
-[void]$menu.Items.Add("-")
+$miStartup = New-Object System.Windows.Forms.ToolStripMenuItem("Run at Windows Startup")
+$miStartup.CheckOnClick = $false
+$miStartup.Checked = Test-WindowsStartupEnabled
+$miStartup.Add_Click({
+    param($sender, $e)
+    Toggle-WindowsStartup -MenuItem $sender
+})
+[void]$script:trayMenu.Items.Add($miStartup)
 
-$miExit = $menu.Items.Add("Exit")
+[void]$script:trayMenu.Items.Add("-")
+
+$miExit = $script:trayMenu.Items.Add("Exit")
 $miExit.Add_Click({ Stop-EngineAndExit })
 
 $script:notifyIcon = New-Object System.Windows.Forms.NotifyIcon
 $script:notifyIcon.Icon = $script:iconGreen.Icon
 $script:notifyIcon.Text = "dev-architect-kit | Starting..."
-$script:notifyIcon.ContextMenuStrip = $menu
+$script:notifyIcon.ContextMenuStrip = $script:trayMenu
 $script:notifyIcon.Visible = $true
 $script:notifyIcon.Add_DoubleClick({ Toggle-MonitorWindow })
 
-# Start Python tray_state engine with redirected UTF-8 stdout/stderr (polled on UI thread via ReadLineAsync)
+# Start tray_state engine with redirected UTF-8 stdout/stderr (polled on UI thread via ReadLineAsync)
 $intervalSafe = [Math]::Max(0.5, $Interval)
-$engineArgs = "-u -m dev_architect_kit.tray_state --stream --interval $intervalSafe"
+if ($script:hasEngineExe) {
+    $engineFile = $script:engineExePath
+    if ($script:engineIsPython) {
+        $engineArgs = "-u -m dev_architect_kit.tray_exe_entry --run-tray-state --stream --interval $intervalSafe"
+    } else {
+        $engineArgs = "--run-tray-state --stream --interval $intervalSafe"
+    }
+} else {
+    $engineFile = $script:venvPython
+    $engineArgs = "-u -m dev_architect_kit.tray_state --stream --interval $intervalSafe"
+}
 if ($BridgeDir -and $BridgeDir.Trim()) {
     $engineArgs += " --bridge-dir `"$($script:bridgeDir)`""
 }
@@ -643,9 +1317,9 @@ if ($NoPopup) {
 }
 
 $psi = New-Object System.Diagnostics.ProcessStartInfo
-$psi.FileName = $script:venvPython
+$psi.FileName = $engineFile
 $psi.Arguments = $engineArgs
-$psi.WorkingDirectory = $script:kitRoot
+$psi.WorkingDirectory = $script:engineWorkDir
 $psi.UseShellExecute = $false
 $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
@@ -721,6 +1395,8 @@ $script:pollTimer.Add_Tick({
         $script:notifyIcon.Icon = $script:iconOrange.Icon
         $script:notifyIcon.Text = "dev-architect-kit | Engine Stopped"
     }
+
+    Process-AutoDispatchQueue
 })
 $script:pollTimer.Start()
 

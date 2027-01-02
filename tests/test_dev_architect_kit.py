@@ -306,6 +306,20 @@ class TestDevArchitectKit(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_verified_check(str(repo), illegal, settings=self.settings)
 
+        captured_env: dict[str, str] = {}
+
+        def _fake_run(_cmd, **kwargs):
+            captured_env.update(kwargs.get("env") or {})
+            return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+
+        with mock.patch("dev_architect_kit.workspace.subprocess.run", side_effect=_fake_run):
+            with mock.patch.dict("os.environ", {"DAK_TEST_KEEP": "yes"}, clear=False):
+                utf8_res = run_verified_check(str(repo), "git_status", settings=self.settings)
+        self.assertTrue(utf8_res["passed"])
+        self.assertEqual(captured_env.get("PYTHONUTF8"), "1")
+        self.assertEqual(captured_env.get("PYTHONIOENCODING"), "utf-8")
+        self.assertEqual(captured_env.get("DAK_TEST_KEEP"), "yes")
+
     def test_clipboard_export_ingest_and_mcp_registration(self) -> None:
         repo = self.ws_a / "clip_repo"
         _init_git_repo(repo)

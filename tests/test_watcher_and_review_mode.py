@@ -258,6 +258,7 @@ class TestWatcherAndReviewMode(unittest.TestCase):
         self.assertEqual(len(emitted), 1)
 
         # Headless CLI 冒烟测试
+        utf8_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
         proc = subprocess.run(
             [
                 sys.executable,
@@ -269,6 +270,7 @@ class TestWatcherAndReviewMode(unittest.TestCase):
                 "--notify-on-start",
                 "--no-popup",
             ],
+            env=utf8_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -519,6 +521,72 @@ class TestWatcherAndReviewMode(unittest.TestCase):
         self.assertIn(f"已复制 {expected_prompt} 到剪贴板", popups[0][1])
         self.assertIn("activator_error: win32 boom", popups[0][1])
 
+    def test_review_copy_only_env_only_affects_review(self) -> None:
+        slug = "safe-review-12345678"
+        status_file = self.bridge_dir / slug / "status.json"
+        status_file.parent.mkdir(parents=True, exist_ok=True)
+
+        def write_state(state: str) -> None:
+            status_file.write_text(
+                json.dumps(
+                    {
+                        "repo_slug": slug,
+                        "repo_path": r"C:\path\to\SafeRepo",
+                        "state": state,
+                        "task_id": "t-safe",
+                        "updated_at": "2027-01-01T00:00:00+00:00",
+                        "last_actor": "antigravity",
+                        "summary": "safe review check",
+                        "review_mode": "strict",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        review_copied: list[str] = []
+        review_calls: list[tuple[str, str, bool]] = []
+        accept_calls: list[tuple[str, str, bool]] = []
+
+        with mock.patch.dict(
+            os.environ,
+            {"DAK_REVIEW_COPY_ONLY": "1", "DAK_AUTO_SEND": "1"},
+            clear=False,
+        ):
+            write_state("READY_FOR_REVIEW")
+            rev_res = dispatch_review(
+                slug,
+                self.settings,
+                auto_send=True,
+                activator=lambda r, e, a: review_calls.append((r, e, a)) or {
+                    "activated": True,
+                    "sent": False,
+                    "reason": "activated_copy_only",
+                },
+                clipboard_writer=review_copied.append,
+                popup_sender=lambda t, m, **kw: True,
+            )
+            self.assertTrue(rev_res["ok"])
+            self.assertTrue(rev_res["copied"])
+            self.assertEqual(review_copied, [f"{REVIEW_PROMPT_PREFIX} SafeRepo"])
+            self.assertEqual(review_calls, [("Gemini", "Antigravity", False)])
+
+            write_state("TASK_READY")
+            acc_res = dispatch_accept(
+                slug,
+                self.settings,
+                auto_send=True,
+                activator=lambda r, k, a: accept_calls.append((r, k, a)) or {
+                    "activated": True,
+                    "sent": True,
+                    "reason": "sent",
+                },
+                clipboard_writer=lambda _txt: None,
+                popup_sender=lambda t, m, **kw: True,
+            )
+            self.assertTrue(acc_res["ok"])
+            self.assertTrue(acc_res["sent"])
+            self.assertEqual(accept_calls, [("SafeRepo", "Antigravity", True)])
+
     def test_watcher_single_project_filter_and_cli(self) -> None:
         repo_a_dir = self.ws / "RepoAlpha"
         repo_b_dir = self.ws / "RepoBeta"
@@ -550,6 +618,7 @@ class TestWatcherAndReviewMode(unittest.TestCase):
         events = watcher.scan_once(emit=True)
         self.assertEqual([e.repo_slug for e in events], [slug_a])
 
+        utf8_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
         proc_slug = subprocess.run(
             [
                 sys.executable,
@@ -563,6 +632,7 @@ class TestWatcherAndReviewMode(unittest.TestCase):
                 "--notify-on-start",
                 "--no-popup",
             ],
+            env=utf8_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -584,6 +654,7 @@ class TestWatcherAndReviewMode(unittest.TestCase):
                 "--notify-on-start",
                 "--no-popup",
             ],
+            env=utf8_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -630,6 +701,26 @@ class TestWatcherAndReviewMode(unittest.TestCase):
         self.assertEqual(recorded[2]["action_label"], "一键审交卷")
         self.assertEqual(recorded[3]["launch_uri"], "")
         self.assertEqual(recorded[3]["action_label"], "")
+
+    def test_watcher_and_dispatch_pass_create_no_window(self) -> None:
+        from dev_architect_kit.dispatch_click import _run_powershell_activator
+        from dev_architect_kit.watcher import send_windows_popup
+
+        expected_flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        captured_flags: list[int] = []
+
+        def _fake_run(_cmd, **kwargs):
+            captured_flags.append(int(kwargs.get("creationflags", -1)))
+            return mock.Mock(returncode=0, stdout='{"activated": true, "sent": true}\n', stderr="")
+
+        with mock.patch("platform.system", return_value="Windows"):
+            with mock.patch("dev_architect_kit.watcher.subprocess.run", side_effect=_fake_run):
+                self.assertTrue(send_windows_popup("title", "msg"))
+            with mock.patch("dev_architect_kit.dispatch_click.subprocess.run", side_effect=_fake_run):
+                res = _run_powershell_activator("Write-Output '{}'", {})
+                self.assertTrue(res["activated"])
+
+        self.assertEqual(captured_flags, [expected_flag, expected_flag])
 
 
 if __name__ == "__main__":

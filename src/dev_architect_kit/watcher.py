@@ -157,6 +157,7 @@ def send_windows_popup(
             errors="replace",
             timeout=15,
             shell=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if proc.returncode == 0:
             return True

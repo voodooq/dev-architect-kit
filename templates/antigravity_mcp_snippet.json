@@ -11,7 +11,9 @@
         "ALLOWED_WORKSPACE_ROOTS": "C:\\path\\to\\your-workspace",
         "MAX_REVIEW_ROUNDS": "3",
         "MAX_DIFF_CHARS": "50000",
-        "DEV_ARCHITECT_REVIEW_MODE": "strict"
+        "DEV_ARCHITECT_REVIEW_MODE": "strict",
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8"
       }
     }
   }

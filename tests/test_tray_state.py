@@ -10,8 +10,10 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from unittest import mock
+
 from dev_architect_kit.config import Settings
-from dev_architect_kit.tray_state import TrayConfig, TrayStateManager
+from dev_architect_kit.tray_state import TrayConfig, TrayStateManager, list_visible_ide_windows
 from dev_architect_kit.workspace import repo_slug
 
 
@@ -345,6 +347,17 @@ class TestTrayState(unittest.TestCase):
         ):
             self.assertIn(ckey, payload["counts"])
         self.assertEqual(self._find_project(payload, slug)["bridge_state"], "TASK_READY")
+
+    def test_list_visible_ide_windows_uses_ctypes_without_subprocess(self) -> None:
+        with mock.patch(
+            "subprocess.run",
+            side_effect=AssertionError("list_visible_ide_windows must not spawn subprocesses"),
+        ):
+            titles = list_visible_ide_windows("Antigravity")
+        self.assertIsInstance(titles, list)
+        for item in titles:
+            self.assertIsInstance(item, str)
+            self.assertIn("antigravity", item.lower())
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ from dev_architect_kit.config import Settings
 
 MAX_SINGLE_FILE_DIFF_LINES = 400
 MAX_UNTRACKED_PREVIEW_LINES = 60
+_CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 IGNORED_DIRS: frozenset[str] = frozenset(
     {
@@ -191,6 +192,7 @@ def _run_cmd(
         errors="replace",
         timeout=timeout,
         shell=False,
+        creationflags=_CREATE_NO_WINDOW,
     )
 
 
@@ -527,16 +529,22 @@ def run_verified_check(repo_root: Path, preset: str, timeout: int = 180) -> dict
         allowed = ", ".join(sorted(WHITELISTED_PRESETS.keys()))
         raise ValueError(f"Unsupported preset '{preset}'. Allowed presets: {allowed}")
     cmd = WHITELISTED_PRESETS[key]
+    # NOTE: 强制子进程使用 UTF-8，避免 MCP 在 Windows CP936 环境下读取中文输出触发 UnicodeDecodeError
+    sub_env = dict(os.environ)
+    sub_env["PYTHONUTF8"] = "1"
+    sub_env["PYTHONIOENCODING"] = "utf-8"
     try:
         proc = subprocess.run(
             cmd,
             cwd=str(repo_root),
+            env=sub_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=timeout,
             shell=False,
+            creationflags=_CREATE_NO_WINDOW,
         )
     except FileNotFoundError as exc:
         return {
@@ -613,6 +621,7 @@ def write_clipboard(text: str) -> None:
             capture_output=True,
             timeout=15,
             shell=False,
+            creationflags=_CREATE_NO_WINDOW,
         )
         if proc.returncode != 0:
             fallback = subprocess.run(
@@ -621,6 +630,7 @@ def write_clipboard(text: str) -> None:
                 capture_output=True,
                 timeout=15,
                 shell=False,
+                creationflags=_CREATE_NO_WINDOW,
             )
             if fallback.returncode != 0:
                 raise RuntimeError(
@@ -661,6 +671,7 @@ def read_clipboard() -> str:
             capture_output=True,
             timeout=15,
             shell=False,
+            creationflags=_CREATE_NO_WINDOW,
         )
         if proc.returncode != 0:
             raise RuntimeError(

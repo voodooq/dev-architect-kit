@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import base64
+import ctypes
 import json
 import os
 import platform
-import subprocess
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -54,53 +53,6 @@ _BRIDGE_STATE_ORDER: dict[str, int] = {
     "APPROVED": 4,
     "IDLE": 5,
 }
-
-_LIST_WINDOWS_SCRIPT = r"""
-$keyword = $env:DAK_IDE_KEYWORD
-if (-not $keyword) {
-    '[]'
-    exit 0
-}
-Add-Type @"
-using System;
-using System.Collections.Generic;
-using System.Runtime.InteropServices;
-using System.Text;
-
-public static class DakTrayWin32 {
-    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    public static extern bool EnumWindows(EnumWindowsProc enumProc, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    public static extern bool IsWindowVisible(IntPtr hWnd);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-
-    [DllImport("user32.dll")]
-    public static extern int GetWindowTextLength(IntPtr hWnd);
-}
-"@
-$needle = $keyword.ToLowerInvariant()
-$titles = New-Object System.Collections.Generic.List[string]
-$callback = [DakTrayWin32+EnumWindowsProc]{
-    param([IntPtr]$hwnd, [IntPtr]$lparam)
-    if (-not [DakTrayWin32]::IsWindowVisible($hwnd)) { return $true }
-    $len = [DakTrayWin32]::GetWindowTextLength($hwnd)
-    if ($len -le 0) { return $true }
-    $sb = New-Object System.Text.StringBuilder ($len + 1)
-    [void][DakTrayWin32]::GetWindowText($hwnd, $sb, $sb.Capacity)
-    $title = $sb.ToString()
-    if ($title.ToLowerInvariant().Contains($needle)) {
-        $titles.Add($title)
-    }
-    return $true
-}
-[void][DakTrayWin32]::EnumWindows($callback, [IntPtr]::Zero)
-ConvertTo-Json -InputObject @($titles.ToArray()) -Compress
-"""
 
 
 @dataclass(frozen=True)
@@ -172,52 +124,49 @@ def _fingerprint_str(fingerprint: tuple[str, str, str]) -> str:
 
 
 def list_visible_ide_windows(ide_keyword: str = "Antigravity") -> list[str]:
-    """Return visible top-level window titles containing ide_keyword (case-insensitive)."""
-    needle = ide_keyword.strip()
+    """Return sorted, deduplicated visible top-level window titles containing ide_keyword."""
+    needle = ide_keyword.strip().lower()
     if not needle or platform.system() != "Windows":
         return []
 
-    encoded = base64.b64encode(_LIST_WINDOWS_SCRIPT.encode("utf-16le")).decode("ascii")
-    env = dict(os.environ)
-    env["DAK_IDE_KEYWORD"] = needle
-
+    # NOTE: 使用原生 Win32 ctypes 枚举窗口，避免 --noconsole exe 每 2 秒拉起 powershell.exe 闪黑框抢焦点
     try:
-        proc = subprocess.run(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-EncodedCommand",
-                encoded,
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=10,
-            shell=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return []
+        from ctypes import wintypes
 
-    if proc.returncode != 0:
-        return []
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        enum_proc_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
-    lines = proc.stdout.strip().splitlines()
-    if not lines:
+        user32.EnumWindows.argtypes = [enum_proc_type, wintypes.LPARAM]
+        user32.EnumWindows.restype = wintypes.BOOL
+        user32.IsWindowVisible.argtypes = [wintypes.HWND]
+        user32.IsWindowVisible.restype = wintypes.BOOL
+        user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+
+        titles: set[str] = set()
+
+        def _enum_callback(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            copied = user32.GetWindowTextW(hwnd, buf, length + 1)
+            if copied <= 0:
+                return True
+            title = buf.value
+            if title and needle in title.lower():
+                titles.add(title)
+            return True
+
+        callback = enum_proc_type(_enum_callback)
+        user32.EnumWindows(callback, 0)
+        return sorted(titles)
+    except (OSError, AttributeError, ValueError):
         return []
-    try:
-        parsed = json.loads(lines[-1])
-    except json.JSONDecodeError:
-        return []
-    if isinstance(parsed, str):
-        return [parsed] if parsed.strip() else []
-    if isinstance(parsed, list):
-        return [str(item) for item in parsed if str(item).strip()]
-    return []
 
 
 def _is_ignored_workspace_dir(path: Path) -> bool:
@@ -294,7 +243,7 @@ class TrayStateManager:
         self._error_seen: dict[str, int] = {}
         self._auto_checked_in: dict[str, dict[str, Any]] = {}
         self._manual_overrides: dict[str, dict[str, Any]] = {}
-        self._last_overrides_mtime_ns: int | None = None
+        self._last_overrides_sig: tuple[int, int] | None = None
 
     def set_manual_offline(self, slug: str, offline: bool) -> None:
         """Persist a manual offline override for a repository slug."""
@@ -315,15 +264,16 @@ class TrayStateManager:
     def _sync_overrides_from_disk(self) -> None:
         path = self.manual_offline_file
         if not path.is_file():
-            self._last_overrides_mtime_ns = None
+            self._last_overrides_sig = None
             return
         try:
-            mtime_ns = path.stat().st_mtime_ns
+            st = path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
         except OSError:
             return
-        if self._last_overrides_mtime_ns == mtime_ns:
+        if self._last_overrides_sig == sig:
             return
-        self._last_overrides_mtime_ns = mtime_ns
+        self._last_overrides_sig = sig
         try:
             raw = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
@@ -358,7 +308,8 @@ class TrayStateManager:
                 json.dumps(self._manual_overrides, ensure_ascii=False, indent=2) + "\n",
                 encoding="utf-8",
             )
-            self._last_overrides_mtime_ns = path.stat().st_mtime_ns
+            st = path.stat()
+            self._last_overrides_sig = (st.st_mtime_ns, st.st_size)
         except OSError:
             return
 

@@ -441,6 +441,7 @@ def _run_powershell_activator(script: str, env: dict[str, str]) -> dict[str, Any
         errors="replace",
         timeout=15,
         shell=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if proc.returncode != 0:
         return {
@@ -617,7 +618,12 @@ def dispatch_review(
     clip_fn = clipboard_writer or write_clipboard
     clip_fn(prompt_text)
 
-    effective_auto_send = auto_send and os.environ.get("DAK_AUTO_SEND", "1") != "0"
+    # NOTE: DAK_REVIEW_COPY_ONLY=1 仅将审卷降级为激活窗口+复制，不影响 dispatch_accept 的自动发送
+    effective_auto_send = (
+        auto_send
+        and os.environ.get("DAK_AUTO_SEND", "1") != "0"
+        and os.environ.get("DAK_REVIEW_COPY_ONLY", "0") != "1"
+    )
     notify_fn = popup_sender or send_windows_popup
 
     try:
