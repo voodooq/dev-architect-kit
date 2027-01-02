@@ -28,67 +28,112 @@ REVIEW_PROMPT_PREFIX = "审核"
 _DAK_WIN32_CS = r"""
 Add-Type @"
 using System;
-using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
-
 public static class DakWin32 {
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-
-    [StructLayout(LayoutKind.Sequential)]
-    public struct RECT {
-        public int Left;
-        public int Top;
-        public int Right;
-        public int Bottom;
-    }
-
-    [DllImport("user32.dll")]
-    public static extern bool EnumWindows(EnumWindowsProc enumProc, IntPtr lParam);
-
-    [DllImport("user32.dll")]
-    public static extern bool IsWindowVisible(IntPtr hWnd);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
-
-    [DllImport("user32.dll")]
-    public static extern int GetWindowTextLength(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
-
-    [DllImport("user32.dll")]
-    public static extern bool SetForegroundWindow(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    public static extern bool BringWindowToTop(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    public static extern IntPtr GetForegroundWindow();
-
-    [DllImport("user32.dll")]
-    public static extern bool IsIconic(IntPtr hWnd);
-
-    [DllImport("user32.dll")]
-    public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-
-    [DllImport("user32.dll")]
-    public static extern bool SetCursorPos(int X, int Y);
-
-    [DllImport("user32.dll")]
-    public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
-
-    [DllImport("user32.dll")]
-    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
-
-    [DllImport("kernel32.dll")]
-    public static extern uint GetCurrentThreadId();
-
-    [DllImport("user32.dll")]
-    public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc enumProc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")] public static extern int GetWindowTextLength(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT Point);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 }
 "@
+"""
+
+_DAK_ACTIVATION_HELPERS_PS = r"""
+[void][DakWin32]::SetProcessDPIAware()
+function Invoke-DakActivate([IntPtr]$hwnd) {
+    if ([DakWin32]::IsIconic($hwnd)) { [void][DakWin32]::ShowWindow($hwnd, 9) }
+    $cur = [DakWin32]::GetCurrentThreadId()
+    $tp = [uint32]0
+    $tt = [DakWin32]::GetWindowThreadProcessId($hwnd, [ref]$tp)
+    for ($i = 1; $i -le 3; $i++) {
+        $fg = [DakWin32]::GetForegroundWindow()
+        $fp = [uint32]0
+        $ft = if ($fg -ne [IntPtr]::Zero) { [DakWin32]::GetWindowThreadProcessId($fg, [ref]$fp) } else { [uint32]0 }
+        $af = $false; $at = $false
+        if ($ft -ne 0 -and $ft -ne $cur) { $af = [DakWin32]::AttachThreadInput($cur, $ft, $true) }
+        if ($tt -ne 0 -and $tt -ne $cur -and $tt -ne $ft) { $at = [DakWin32]::AttachThreadInput($cur, $tt, $true) }
+        try {
+            if ($i -ge 2) {
+                [DakWin32]::keybd_event(0x12, 0, 0, [UIntPtr]::Zero)
+                [DakWin32]::keybd_event(0x12, 0, 2, [UIntPtr]::Zero)
+            }
+            [void][DakWin32]::BringWindowToTop($hwnd)
+            [void][DakWin32]::SetForegroundWindow($hwnd)
+        } finally {
+            if ($at) { [void][DakWin32]::AttachThreadInput($cur, $tt, $false) }
+            if ($af) { [void][DakWin32]::AttachThreadInput($cur, $ft, $false) }
+        }
+        Start-Sleep -Milliseconds 150
+        if ([DakWin32]::GetForegroundWindow() -eq $hwnd) { return $true }
+    }
+    return ([DakWin32]::GetForegroundWindow() -eq $hwnd)
+}
+function Test-DakUnoccluded([IntPtr]$hwnd, [int]$x, [int]$y) {
+    $pt = New-Object DakWin32+POINT; $pt.X = $x; $pt.Y = $y
+    $hit = [DakWin32]::WindowFromPoint($pt)
+    $root = if ($hit -ne [IntPtr]::Zero) { [DakWin32]::GetAncestor($hit, 2) } else { [IntPtr]::Zero }
+    if ($root -eq $hwnd) { return $true }
+    Start-Sleep -Milliseconds 300
+    [void][DakWin32]::BringWindowToTop($hwnd)
+    [void][DakWin32]::SetForegroundWindow($hwnd)
+    Start-Sleep -Milliseconds 100
+    $hit = [DakWin32]::WindowFromPoint($pt)
+    $root = if ($hit -ne [IntPtr]::Zero) { [DakWin32]::GetAncestor($hit, 2) } else { [IntPtr]::Zero }
+    return ($root -eq $hwnd)
+}
+function Find-DakUiaInput([IntPtr]$hwnd, $rect) {
+    try {
+        Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes -ErrorAction Stop | Out-Null
+        $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+        if ($null -eq $rootEl) { return $null }
+        $cond = New-Object System.Windows.Automation.OrCondition(
+            (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)),
+            (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document))
+        )
+        $els = $rootEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
+        $winH = [Math]::Max(1, $rect.Bottom - $rect.Top)
+        $minBottom = $rect.Top + [int]($winH * 0.45)
+        $minTop = $rect.Top + [int]($winH * 0.40)
+        # Reject full-window/panel Document containers so Electron apps fall back to safe coords.
+        $maxInputH = [int]($winH * 0.35)
+        $best = $null; $bestB = -1.0; $bestW = -1.0; $bestX = 0; $bestY = 0
+        foreach ($el in $els) {
+            try {
+                if ($el.Current.IsOffscreen -or -not $el.Current.IsEnabled -or -not $el.Current.IsKeyboardFocusable) { continue }
+                $br = $el.Current.BoundingRectangle
+                if ([double]::IsNaN($br.Width) -or [double]::IsInfinity($br.Width) -or [double]::IsNaN($br.Height) -or [double]::IsInfinity($br.Height)) { continue }
+                if ($br.Width -lt 80 -or $br.Height -lt 16 -or $br.Height -gt $maxInputH -or $br.Bottom -le $minBottom -or $br.Top -lt $minTop) { continue }
+                $cx = [int]($br.Left + ($br.Width / 2.0))
+                $cy = [int]($br.Top + ($br.Height / 2.0))
+                if ($cx -lt $rect.Left -or $cx -gt $rect.Right -or $cy -lt $rect.Top -or $cy -gt $rect.Bottom) { continue }
+                if ($br.Bottom -gt ($bestB + 4) -or ([Math]::Abs($br.Bottom - $bestB) -le 4 -and $br.Width -gt $bestW)) {
+                    $best = $el; $bestB = $br.Bottom; $bestW = $br.Width; $bestX = $cx; $bestY = $cy
+                }
+            } catch {}
+        }
+        if ($null -ne $best) { return [pscustomobject]@{ element = $best; x = $bestX; y = $bestY } }
+    } catch {}
+    return $null
+}
 """
 
 _ACTIVATE_AND_SEND_SCRIPT = (
@@ -102,11 +147,12 @@ $clickOffsetX = if ($env:DAK_CHAT_CLICK_OFFSET_X) { [int]$env:DAK_CHAT_CLICK_OFF
 $clickOffsetY = if ($env:DAK_CHAT_CLICK_OFFSET_Y) { [int]$env:DAK_CHAT_CLICK_OFFSET_Y } else { 95 }
 
 if (-not $repoName -or -not $ideKeyword) {
-    @{ activated = $false; sent = $false; reason = 'missing_target'; match_count = 0 } | ConvertTo-Json -Compress
+    @{ activated = $false; sent = $false; reason = 'missing_target'; match_count = 0; focus_method = 'none' } | ConvertTo-Json -Compress
     exit 0
 }
 """
     + _DAK_WIN32_CS
+    + _DAK_ACTIVATION_HELPERS_PS
     + r"""
 $repoMatches = New-Object System.Collections.Generic.List[object]
 $parentMatches = New-Object System.Collections.Generic.List[object]
@@ -138,77 +184,80 @@ $callback = [DakWin32+EnumWindowsProc]{
 $matchesList = if ($repoMatches.Count -gt 0) { $repoMatches } else { $parentMatches }
 
 if ($matchesList.Count -eq 0) {
-    @{ activated = $false; sent = $false; reason = 'window_not_found'; match_count = 0 } | ConvertTo-Json -Compress
+    @{ activated = $false; sent = $false; reason = 'window_not_found'; match_count = 0; focus_method = 'none' } | ConvertTo-Json -Compress
     exit 0
 }
 if ($matchesList.Count -gt 1) {
-    @{ activated = $false; sent = $false; reason = 'window_ambiguous'; match_count = $matchesList.Count } | ConvertTo-Json -Compress
+    @{ activated = $false; sent = $false; reason = 'window_ambiguous'; match_count = $matchesList.Count; focus_method = 'none' } | ConvertTo-Json -Compress
     exit 0
 }
 
 $target = $matchesList[0]
 $targetHwnd = [IntPtr]$target.hwnd
-if ([DakWin32]::IsIconic($targetHwnd)) {
-    [void][DakWin32]::ShowWindow($targetHwnd, 9)
-}
-
-$fgHwnd = [DakWin32]::GetForegroundWindow()
-$dummyPid = [uint32]0
-$fgThread = if ($fgHwnd -ne [IntPtr]::Zero) { [DakWin32]::GetWindowThreadProcessId($fgHwnd, [ref]$dummyPid) } else { [uint32]0 }
-$curThread = [DakWin32]::GetCurrentThreadId()
-$attached = $false
-if ($fgThread -ne 0 -and $fgThread -ne $curThread) {
-    $attached = [DakWin32]::AttachThreadInput($curThread, $fgThread, $true)
-}
-try {
-    [void][DakWin32]::BringWindowToTop($targetHwnd)
-    [void][DakWin32]::SetForegroundWindow($targetHwnd)
-} finally {
-    if ($attached) {
-        [void][DakWin32]::AttachThreadInput($curThread, $fgThread, $false)
-    }
-}
-Start-Sleep -Milliseconds 150
-
-if ([DakWin32]::GetForegroundWindow() -ne $targetHwnd) {
-    @{ activated = $false; sent = $false; reason = 'foreground_verify_failed'; match_count = 1; title = $target.title } | ConvertTo-Json -Compress
+if (-not (Invoke-DakActivate $targetHwnd)) {
+    @{ activated = $false; sent = $false; reason = 'foreground_verify_failed'; match_count = 1; title = $target.title; focus_method = 'none' } | ConvertTo-Json -Compress
     exit 0
 }
 
 if (-not $autoSend) {
-    @{ activated = $true; sent = $false; reason = 'activated_copy_only'; match_count = 1; title = $target.title } | ConvertTo-Json -Compress
+    @{ activated = $true; sent = $false; reason = 'activated_copy_only'; match_count = 1; title = $target.title; focus_method = 'none' } | ConvertTo-Json -Compress
     exit 0
 }
 
 Start-Sleep -Milliseconds 250
 if ([DakWin32]::GetForegroundWindow() -ne $targetHwnd) {
-    @{ activated = $false; sent = $false; reason = 'foreground_lost_before_send'; match_count = 1; title = $target.title } | ConvertTo-Json -Compress
+    @{ activated = $false; sent = $false; reason = 'foreground_lost_before_send'; match_count = 1; title = $target.title; focus_method = 'none' } | ConvertTo-Json -Compress
     exit 0
 }
 
 Add-Type -AssemblyName System.Windows.Forms | Out-Null
+$focusMethod = 'coords'
 
 if ($focusKeys) {
+    $focusMethod = 'focus_keys'
     [System.Windows.Forms.SendKeys]::SendWait($focusKeys)
     Start-Sleep -Milliseconds 200
 } else {
     $rect = New-Object DakWin32+RECT
     if ([DakWin32]::GetWindowRect($targetHwnd, [ref]$rect)) {
-        $clickX = [Math]::Max($rect.Left + 20, $rect.Right - $clickOffsetX)
-        $clickY = [Math]::Max($rect.Top + 20, $rect.Bottom - $clickOffsetY)
+        $uiaHit = Find-DakUiaInput $targetHwnd $rect
+        if ($null -ne $uiaHit) {
+            $focusMethod = 'uia'
+            $clickX = [int]$uiaHit.x
+            $clickY = [int]$uiaHit.y
+        } else {
+            $focusMethod = 'coords'
+            $clickX = [Math]::Max($rect.Left + 20, $rect.Right - $clickOffsetX)
+            $clickY = [Math]::Max($rect.Top + 20, $rect.Bottom - $clickOffsetY)
+        }
+        if (-not (Test-DakUnoccluded $targetHwnd $clickX $clickY)) {
+            @{ activated = $false; sent = $false; reason = 'click_point_occluded'; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
+            exit 0
+        }
+        if ([DakWin32]::GetForegroundWindow() -ne $targetHwnd) {
+            @{ activated = $false; sent = $false; reason = 'foreground_lost_before_send'; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
+            exit 0
+        }
         [void][DakWin32]::SetCursorPos($clickX, $clickY)
         Start-Sleep -Milliseconds 60
         [DakWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
         [DakWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-        Start-Sleep -Milliseconds 180
+        if ($null -ne $uiaHit) {
+            try { [void]$uiaHit.element.SetFocus() } catch {}
+        }
+        Start-Sleep -Milliseconds 200
     }
 }
 
+if ([DakWin32]::GetForegroundWindow() -ne $targetHwnd) {
+    @{ activated = $false; sent = $false; reason = 'foreground_lost_before_send'; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
+    exit 0
+}
 [System.Windows.Forms.SendKeys]::SendWait('^v')
-Start-Sleep -Milliseconds 150
+Start-Sleep -Milliseconds 200
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 
-@{ activated = $true; sent = $true; reason = 'sent'; match_count = 1; title = $target.title } | ConvertTo-Json -Compress
+@{ activated = $true; sent = $true; reason = 'sent'; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
 exit 0
 """
 )
@@ -235,11 +284,12 @@ if ($env:DAK_REVIEW_CLICK_OFFSET_Y) {
 }
 
 if (-not $reviewKeyword) {
-    @{ activated = $false; sent = $false; reason = 'missing_target'; match_count = 0 } | ConvertTo-Json -Compress
+    @{ activated = $false; sent = $false; reason = 'missing_target'; match_count = 0; focus_method = 'none' } | ConvertTo-Json -Compress
     exit 0
 }
 """
     + _DAK_WIN32_CS
+    + _DAK_ACTIVATION_HELPERS_PS
     + r"""
 $matchesList = New-Object System.Collections.Generic.List[object]
 $reviewLower = $reviewKeyword.ToLowerInvariant()
@@ -267,77 +317,80 @@ $callback = [DakWin32+EnumWindowsProc]{
 [void][DakWin32]::EnumWindows($callback, [IntPtr]::Zero)
 
 if ($matchesList.Count -eq 0) {
-    @{ activated = $false; sent = $false; reason = 'window_not_found'; match_count = 0 } | ConvertTo-Json -Compress
+    @{ activated = $false; sent = $false; reason = 'window_not_found'; match_count = 0; focus_method = 'none' } | ConvertTo-Json -Compress
     exit 0
 }
 if ($matchesList.Count -gt 1) {
-    @{ activated = $false; sent = $false; reason = 'window_ambiguous'; match_count = $matchesList.Count } | ConvertTo-Json -Compress
+    @{ activated = $false; sent = $false; reason = 'window_ambiguous'; match_count = $matchesList.Count; focus_method = 'none' } | ConvertTo-Json -Compress
     exit 0
 }
 
 $target = $matchesList[0]
 $targetHwnd = [IntPtr]$target.hwnd
-if ([DakWin32]::IsIconic($targetHwnd)) {
-    [void][DakWin32]::ShowWindow($targetHwnd, 9)
-}
-
-$fgHwnd = [DakWin32]::GetForegroundWindow()
-$dummyPid = [uint32]0
-$fgThread = if ($fgHwnd -ne [IntPtr]::Zero) { [DakWin32]::GetWindowThreadProcessId($fgHwnd, [ref]$dummyPid) } else { [uint32]0 }
-$curThread = [DakWin32]::GetCurrentThreadId()
-$attached = $false
-if ($fgThread -ne 0 -and $fgThread -ne $curThread) {
-    $attached = [DakWin32]::AttachThreadInput($curThread, $fgThread, $true)
-}
-try {
-    [void][DakWin32]::BringWindowToTop($targetHwnd)
-    [void][DakWin32]::SetForegroundWindow($targetHwnd)
-} finally {
-    if ($attached) {
-        [void][DakWin32]::AttachThreadInput($curThread, $fgThread, $false)
-    }
-}
-Start-Sleep -Milliseconds 150
-
-if ([DakWin32]::GetForegroundWindow() -ne $targetHwnd) {
-    @{ activated = $false; sent = $false; reason = 'foreground_verify_failed'; match_count = 1; title = $target.title } | ConvertTo-Json -Compress
+if (-not (Invoke-DakActivate $targetHwnd)) {
+    @{ activated = $false; sent = $false; reason = 'foreground_verify_failed'; match_count = 1; title = $target.title; focus_method = 'none' } | ConvertTo-Json -Compress
     exit 0
 }
 
 if (-not $autoSend) {
-    @{ activated = $true; sent = $false; reason = 'activated_copy_only'; match_count = 1; title = $target.title } | ConvertTo-Json -Compress
+    @{ activated = $true; sent = $false; reason = 'activated_copy_only'; match_count = 1; title = $target.title; focus_method = 'none' } | ConvertTo-Json -Compress
     exit 0
 }
 
 Start-Sleep -Milliseconds 250
 if ([DakWin32]::GetForegroundWindow() -ne $targetHwnd) {
-    @{ activated = $false; sent = $false; reason = 'foreground_lost_before_send'; match_count = 1; title = $target.title } | ConvertTo-Json -Compress
+    @{ activated = $false; sent = $false; reason = 'foreground_lost_before_send'; match_count = 1; title = $target.title; focus_method = 'none' } | ConvertTo-Json -Compress
     exit 0
 }
 
 Add-Type -AssemblyName System.Windows.Forms | Out-Null
+$focusMethod = 'coords'
 
 if ($focusKeys) {
+    $focusMethod = 'focus_keys'
     [System.Windows.Forms.SendKeys]::SendWait($focusKeys)
     Start-Sleep -Milliseconds 200
 } else {
     $rect = New-Object DakWin32+RECT
     if ([DakWin32]::GetWindowRect($targetHwnd, [ref]$rect)) {
-        $clickX = [Math]::Max($rect.Left + 20, [Math]::Min($rect.Right - 20, $rect.Left + [int](($rect.Right - $rect.Left) * $xRatio)))
-        $clickY = [Math]::Max($rect.Top + 20, $rect.Bottom - $offsetY)
+        $uiaHit = Find-DakUiaInput $targetHwnd $rect
+        if ($null -ne $uiaHit) {
+            $focusMethod = 'uia'
+            $clickX = [int]$uiaHit.x
+            $clickY = [int]$uiaHit.y
+        } else {
+            $focusMethod = 'coords'
+            $clickX = [Math]::Max($rect.Left + 20, [Math]::Min($rect.Right - 20, $rect.Left + [int](($rect.Right - $rect.Left) * $xRatio)))
+            $clickY = [Math]::Max($rect.Top + 20, $rect.Bottom - $offsetY)
+        }
+        if (-not (Test-DakUnoccluded $targetHwnd $clickX $clickY)) {
+            @{ activated = $false; sent = $false; reason = 'click_point_occluded'; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
+            exit 0
+        }
+        if ([DakWin32]::GetForegroundWindow() -ne $targetHwnd) {
+            @{ activated = $false; sent = $false; reason = 'foreground_lost_before_send'; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
+            exit 0
+        }
         [void][DakWin32]::SetCursorPos($clickX, $clickY)
         Start-Sleep -Milliseconds 60
         [DakWin32]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero)
         [DakWin32]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero)
-        Start-Sleep -Milliseconds 180
+        if ($null -ne $uiaHit) {
+            try { [void]$uiaHit.element.SetFocus() } catch {}
+        }
+        Start-Sleep -Milliseconds 200
     }
 }
 
+if ([DakWin32]::GetForegroundWindow() -ne $targetHwnd) {
+    @{ activated = $false; sent = $false; reason = 'foreground_lost_before_send'; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
+    exit 0
+}
 [System.Windows.Forms.SendKeys]::SendWait('^v')
-Start-Sleep -Milliseconds 150
+Start-Sleep -Milliseconds 200
 [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
 
-@{ activated = $true; sent = $true; reason = 'sent'; match_count = 1; title = $target.title } | ConvertTo-Json -Compress
+@{ activated = $true; sent = $true; reason = 'sent'; match_count = 1; title = $target.title; focus_method = $focusMethod } | ConvertTo-Json -Compress
 exit 0
 """
 )
@@ -423,7 +476,13 @@ def _run_powershell_activator(script: str, env: dict[str, str]) -> dict[str, Any
     if platform.system() != "Windows":
         return {"activated": False, "sent": False, "reason": "unsupported_os"}
 
+    # Pass decoded script via stdin Invoke-Expression to avoid CreateProcess's 32767-char
+    # command-line limit while keeping zero temp .ps1 files on disk.
     encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    bootstrap = (
+        "Invoke-Expression ([System.Text.Encoding]::Unicode.GetString("
+        f"[Convert]::FromBase64String('{encoded}')))\n"
+    )
     proc = subprocess.run(
         [
             "powershell.exe",
@@ -431,9 +490,10 @@ def _run_powershell_activator(script: str, env: dict[str, str]) -> dict[str, Any
             "-NonInteractive",
             "-WindowStyle",
             "Hidden",
-            "-EncodedCommand",
-            encoded,
+            "-Command",
+            "-",
         ],
+        input=bootstrap,
         env=env,
         capture_output=True,
         text=True,

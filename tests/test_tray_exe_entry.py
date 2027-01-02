@@ -217,7 +217,7 @@ class TestTrayExeEntry(unittest.TestCase):
         self.assertIn("function Select-ListViewRowBySlug", text)
         self.assertIn("function Select-DefaultListViewRow", text)
         self.assertIn("$script:cmbLockProject.Add_SelectedIndexChanged", text)
-        self.assertIn("Select-ListViewRowBySlug -Slug $lockedSlug", text)
+        self.assertIn("Select-ListViewRowBySlug -Slug $effectiveSlug", text)
         self.assertIn("([string]$proj.bridge_state).Trim().ToUpperInvariant()", text)
         self.assertIn("$script:listView.SelectedItems.Count -eq 0", text)
         self.assertIn("$target.Focused = $true", text)
@@ -239,6 +239,81 @@ class TestTrayExeEntry(unittest.TestCase):
             "function Get-ActiveLimitSlug",
         ):
             self.assertIn(token, text)
+
+    def test_settings_load_discovers_dotenv_via_bridge_dir_parent(self) -> None:
+        from dev_architect_kit.config import Settings
+
+        fake_root = self.root / "portable_kit"
+        fake_bridge = fake_root / "bridge"
+        fake_bridge.mkdir(parents=True)
+        ws_dir = self.root / "my_workspace"
+        ws_dir.mkdir()
+        (fake_root / ".env").write_text(
+            f"ALLOWED_WORKSPACE_ROOTS={ws_dir}\nMAX_REVIEW_ROUNDS=5\n",
+            encoding="utf-8",
+        )
+
+        missing_pkg_root = self.root / "meipass_empty"
+        missing_pkg_root.mkdir()
+        with mock.patch("dev_architect_kit.config.PACKAGE_ROOT", missing_pkg_root):
+            with mock.patch.dict(
+                "os.environ",
+                {"DEV_ARCHITECT_BRIDGE_DIR": str(fake_bridge)},
+                clear=True,
+            ):
+                loaded = Settings.load()
+
+        self.assertEqual(loaded.allowed_workspace_roots, [ws_dir.resolve()])
+        self.assertEqual(loaded.max_review_rounds, 5)
+        self.assertEqual(loaded.bridge_dir, fake_bridge.resolve())
+
+    def test_tray_script_has_auto_follow_ide_mode(self) -> None:
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "BridgeTrayApp.ps1"
+        raw = script_path.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertTrue(all(byte < 128 for byte in raw))
+        text = raw.decode("ascii")
+        for token in (
+            "Auto (Follow IDE)",
+            "__AUTO_IDE__",
+            "active_ide_slug",
+            "function Is-FollowIdeLockMode",
+            "function Get-RawLockedSlug",
+        ):
+            self.assertIn(token, text)
+
+    def test_tray_script_has_auto_accept_retry_and_valid_ps51_ast(self) -> None:
+        script_path = Path(__file__).resolve().parents[1] / "scripts" / "BridgeTrayApp.ps1"
+        raw = script_path.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertTrue(all(byte < 128 for byte in raw))
+        text = raw.decode("ascii")
+        for token in (
+            "$script:pendingAutoAccepts",
+            "$script:AUTO_ACCEPT_RETRY_SECONDS = 25",
+            "function Check-PendingAutoAcceptRetries",
+            "Auto-Accept unacked after",
+            "please click Accept Task manually",
+            "$script:pendingAutoAccepts.Clear()",
+            "if ($script:pendingAutoAccepts.ContainsKey($Slug))",
+        ):
+            self.assertIn(token, text)
+
+        ps_check = (
+            f"$t=$null;$e=$null;"
+            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{script_path}',[ref]$t,[ref]$e);"
+            f"if($e.Count -gt 0){{$e|ForEach-Object{{Write-Error $_.Message}};exit 1}}"
+        )
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_check],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
 
 if __name__ == "__main__":

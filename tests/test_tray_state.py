@@ -359,6 +359,62 @@ class TestTrayState(unittest.TestCase):
             self.assertIsInstance(item, str)
             self.assertIn("antigravity", item.lower())
 
+    def test_active_ide_slug_z_order_and_sync_active_project_json(self) -> None:
+        repo_a = self.ws / "AlphaProj"
+        repo_b = self.ws / "BetaProj"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        slug_a = self._write_status(repo_a, "READY_FOR_REVIEW", self.base_now, task_id="t-a")
+        slug_b = self._write_status(repo_b, "TASK_READY", self.base_now, task_id="t-b")
+
+        status_a_file = self.bridge_dir / slug_a / "status.json"
+        status_b_file = self.bridge_dir / slug_b / "status.json"
+        before_a = status_a_file.read_text(encoding="utf-8")
+        before_b = status_b_file.read_text(encoding="utf-8")
+
+        # Z-order: BetaProj is topmost first
+        windows = ["BetaProj - Antigravity", "AlphaProj - Antigravity"]
+        mgr = TrayStateManager(
+            settings=self.settings,
+            window_provider=lambda: list(windows),
+            enable_popups=False,
+        )
+
+        active_file = self.bridge_dir / "active_project.json"
+        projects_file = self.bridge_dir / "projects.json"
+
+        with mock.patch(
+            "dev_architect_kit.tray_state.record_active_project",
+            wraps=__import__("dev_architect_kit.bridge", fromlist=["record_active_project"]).record_active_project,
+        ) as m_rec:
+            snap1 = mgr.tick(now=self.base_now)
+            self.assertEqual(snap1["active_ide_slug"], slug_b)
+            self.assertEqual(m_rec.call_count, 1)
+            self.assertTrue(active_file.is_file())
+            self.assertTrue(projects_file.is_file())
+            active1 = json.loads(active_file.read_text(encoding="utf-8"))
+            self.assertEqual(active1["repo_slug"], slug_b)
+            self.assertEqual(active1["last_action"], "tray_auto_checkin")
+
+            # Repeated tick with same active_ide_slug must NOT rewrite active_project.json
+            snap2 = mgr.tick(now=self.base_now + timedelta(seconds=2))
+            self.assertEqual(snap2["active_ide_slug"], slug_b)
+            self.assertEqual(m_rec.call_count, 1)
+
+            # Switching topmost IDE window updates active_ide_slug and active_project.json
+            windows[:] = ["AlphaProj - Antigravity", "BetaProj - Antigravity"]
+            snap3 = mgr.tick(now=self.base_now + timedelta(seconds=4))
+            self.assertEqual(snap3["active_ide_slug"], slug_a)
+            self.assertEqual(m_rec.call_count, 2)
+            active3 = json.loads(active_file.read_text(encoding="utf-8"))
+            self.assertEqual(active3["repo_slug"], slug_a)
+            projects_list = json.loads(projects_file.read_text(encoding="utf-8"))
+            self.assertEqual({p["repo_slug"] for p in projects_list}, {slug_a, slug_b})
+
+        # Existing status.json files must never be overwritten
+        self.assertEqual(status_a_file.read_text(encoding="utf-8"), before_a)
+        self.assertEqual(status_b_file.read_text(encoding="utf-8"), before_b)
+
 
 if __name__ == "__main__":
     unittest.main()

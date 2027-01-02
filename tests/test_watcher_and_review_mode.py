@@ -722,6 +722,47 @@ class TestWatcherAndReviewMode(unittest.TestCase):
 
         self.assertEqual(captured_flags, [expected_flag, expected_flag])
 
+    def test_dispatch_scripts_include_dpi_occlusion_uia_and_safe_invocation(self) -> None:
+        import inspect
+
+        from dev_architect_kit.dispatch_click import (
+            _ACTIVATE_AND_SEND_REVIEW_SCRIPT,
+            _ACTIVATE_AND_SEND_SCRIPT,
+            _DAK_WIN32_CS,
+            _run_powershell_activator,
+        )
+
+        for token in (
+            "struct POINT",
+            "SetProcessDPIAware",
+            "WindowFromPoint",
+            "GetAncestor",
+            "keybd_event",
+        ):
+            self.assertIn(token, _DAK_WIN32_CS)
+
+        for script in (_ACTIVATE_AND_SEND_SCRIPT, _ACTIVATE_AND_SEND_REVIEW_SCRIPT):
+            for token in (
+                "SetProcessDPIAware",
+                "WindowFromPoint",
+                "GetAncestor",
+                "UIAutomationClient",
+                "UIAutomationTypes",
+                "click_point_occluded",
+                "focus_method",
+                "keybd_event(0x12",
+                "foreground_lost_before_send",
+                "$maxInputH",
+                "$minTop",
+            ):
+                self.assertIn(token, script)
+
+        # Ensure _run_powershell_activator streams via stdin (-Command -) to avoid Win32 32767-char limit.
+        runner_src = inspect.getsource(_run_powershell_activator)
+        self.assertIn('"-Command"', runner_src)
+        self.assertIn("input=bootstrap", runner_src)
+        self.assertNotIn("-EncodedCommand", runner_src)
+
 
 if __name__ == "__main__":
     unittest.main()

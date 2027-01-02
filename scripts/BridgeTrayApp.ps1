@@ -227,6 +227,9 @@ function Invoke-DispatchAction {
     }
 
     if ($Manual) {
+        if ($script:pendingAutoAccepts.ContainsKey($Slug)) {
+            $script:pendingAutoAccepts.Remove($Slug)
+        }
         Reset-AutoRoundCount -Slug $Slug
         if ($null -ne $script:lblAutoRounds) {
             $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count 0 -MaxRounds (Get-AutoMaxRounds -Slug $Slug)
@@ -420,8 +423,8 @@ function Update-TrayQuickActions {
     $script:dynamicMenuItems.Add($sep)
 }
 
-function Get-LockedReviewSlug {
-    if ($null -eq $script:cmbLockProject -or $script:cmbLockProject.SelectedIndex -le 0) {
+function Get-RawLockedSlug {
+    if ($null -eq $script:cmbLockProject -or $script:cmbLockProject.SelectedIndex -lt 0) {
         return ""
     }
     $idx = $script:cmbLockProject.SelectedIndex
@@ -429,6 +432,27 @@ function Get-LockedReviewSlug {
         return [string]$script:lockComboSlugs[$idx]
     }
     return ""
+}
+
+function Is-FollowIdeLockMode {
+    return ((Get-RawLockedSlug) -eq $script:AUTO_IDE_LOCK_SENTINEL)
+}
+
+function Get-LockedReviewSlug {
+    $raw = Get-RawLockedSlug
+    if ($raw -eq $script:AUTO_IDE_LOCK_SENTINEL) {
+        if ($script:activeIdeSlug) {
+            return [string]$script:activeIdeSlug
+        }
+        foreach ($key in $script:projectsBySlug.Keys) {
+            $candidate = $script:projectsBySlug[$key]
+            if ($null -ne $candidate -and [string]$candidate.presence -eq "ONLINE" -and [bool]$candidate.window_open) {
+                return [string]$key
+            }
+        }
+        return ""
+    }
+    return $raw
 }
 
 function Update-LockProjectOptions {
@@ -458,7 +482,7 @@ function Update-LockProjectOptions {
         return
     }
     $script:lastLockSignature = $sig
-    $prevSlug = Get-LockedReviewSlug
+    $prevRawSlug = Get-RawLockedSlug
 
     $script:updatingLockOptions = $true
     $script:cmbLockProject.BeginUpdate()
@@ -467,10 +491,19 @@ function Update-LockProjectOptions {
     try {
         $script:cmbLockProject.Items.Clear()
         $script:lockComboSlugs.Clear()
+        [void]$script:cmbLockProject.Items.Add("Auto (Follow IDE)")
+        $script:lockComboSlugs.Add($script:AUTO_IDE_LOCK_SENTINEL)
         [void]$script:cmbLockProject.Items.Add("(None)")
         $script:lockComboSlugs.Add("")
 
-        $targetSlug = if ($prevSlug) { $prevSlug } else { $script:savedLockSlug }
+        $targetSlug = if ($script:lockOptionsInitialized) { $prevRawSlug } else { $script:savedLockSlug }
+        if ($targetSlug -eq $script:AUTO_IDE_LOCK_SENTINEL) {
+            $restoreIndex = 0
+        } elseif ($targetSlug -eq "") {
+            $restoreIndex = 1
+        } else {
+            $restoreIndex = 1
+        }
         foreach ($entry in $entries) {
             $label = if ([int]$nameCounts[$entry.RepoName] -gt 1) {
                 $tail = if ($entry.Slug.Length -gt 8) { $entry.Slug.Substring($entry.Slug.Length - 8) } else { $entry.Slug }
@@ -480,12 +513,13 @@ function Update-LockProjectOptions {
             }
             $newIdx = $script:cmbLockProject.Items.Add($label)
             $script:lockComboSlugs.Add([string]$entry.Slug)
-            if ($targetSlug -and $entry.Slug -eq $targetSlug) {
+            if ($targetSlug -and $targetSlug -ne $script:AUTO_IDE_LOCK_SENTINEL -and $entry.Slug -eq $targetSlug) {
                 $restoreIndex = $newIdx
             }
         }
         $script:cmbLockProject.SelectedIndex = $restoreIndex
-        $restoredSavedLock = (-not $prevSlug -and $restoreIndex -gt 0 -and [bool]$script:savedLockSlug)
+        $script:lockOptionsInitialized = $true
+        $restoredSavedLock = ($prevRawSlug -ne $script:savedLockSlug -and $restoreIndex -gt 1 -and [bool]$script:savedLockSlug -and $script:savedLockSlug -ne $script:AUTO_IDE_LOCK_SENTINEL)
     } finally {
         $script:cmbLockProject.EndUpdate()
         $script:updatingLockOptions = $false
@@ -507,6 +541,7 @@ function Pause-AutoDispatch {
     if ($null -ne $script:chkAutoReview) { $script:chkAutoReview.Checked = $false }
     $script:autoQueue.Clear()
     $script:autoWaitLoggedKeys.Clear()
+    $script:pendingAutoAccepts.Clear()
     if ($LabelSuffix -and $null -ne $script:lblAutoRounds) {
         $script:lblAutoRounds.Text = $LabelSuffix
     }
@@ -542,7 +577,7 @@ function Load-TraySettings {
     $showOfflineDefault = $true
     $autoAcceptDefault = $false
     $autoReviewDefault = $false
-    $script:savedLockSlug = ""
+    $script:savedLockSlug = $script:AUTO_IDE_LOCK_SENTINEL
     $script:defaultLimit = "3"
     $script:perProjectLimits = @{}
 
@@ -860,6 +895,15 @@ function Process-AutoDispatchQueue {
     $limitText = if ($maxRounds -le 0) { "inf" } else { [string]$maxRounds }
     $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count $newCount -MaxRounds $maxRounds
     Invoke-DispatchAction -Action ([string]$item.Action) -Slug ([string]$item.Slug) -RepoName ([string]$item.RepoName)
+    if ([string]$item.Action -eq "accept") {
+        $script:pendingAutoAccepts[[string]$item.Slug] = @{
+            Fingerprint = [string]$item.Fingerprint
+            TaskId = [string]$item.TaskId
+            RepoName = [string]$item.RepoName
+            DispatchedAt = [DateTime]::UtcNow
+            RetryCount = 0
+        }
+    }
     Append-LogLine -Timestamp "" -Level "EVENT" -RepoName $item.RepoName -Message "[AUTO] Auto-dispatched $($item.Action) ($newCount/$limitText)"
 
     if ($maxRounds -gt 0 -and $newCount -ge $maxRounds) {
@@ -976,6 +1020,16 @@ function Update-TraySnapshot {
     if ($null -eq $snap) { return }
     $script:lastSnapshotLine = $JsonLine
 
+    $newActiveIdeSlug = if ($null -ne $snap.PSObject.Properties["active_ide_slug"]) {
+        ([string]$snap.active_ide_slug).Trim()
+    } else {
+        ""
+    }
+    $ideChanged = ($newActiveIdeSlug -and $newActiveIdeSlug -ne $script:activeIdeSlug)
+    if ($newActiveIdeSlug) {
+        $script:activeIdeSlug = $newActiveIdeSlug
+    }
+
     if (-not $SkipEvents -and $null -ne $snap.events) {
         foreach ($ev in $snap.events) {
             Append-LogLine `
@@ -1071,8 +1125,30 @@ function Update-TraySnapshot {
         $script:listView.EndUpdate()
     }
 
+    if ($script:pendingAutoAccepts.Count -gt 0) {
+        foreach ($pendingSlug in @($script:pendingAutoAccepts.Keys)) {
+            $pendingEntry = $script:pendingAutoAccepts[$pendingSlug]
+            $pendingProj = $script:projectsBySlug[$pendingSlug]
+            if ($null -eq $pendingProj) {
+                $script:pendingAutoAccepts.Remove($pendingSlug)
+                continue
+            }
+            $pState = ([string]$pendingProj.bridge_state).Trim().ToUpperInvariant()
+            $pFp = "$pendingSlug|$([string]$pendingProj.task_id)|$([string]$pendingProj.bridge_state)|$([string]$pendingProj.updated_at)"
+            if (($pState -ne "TASK_READY" -and $pState -ne "NEEDS_REVISION") -or $pFp -ne [string]$pendingEntry.Fingerprint) {
+                $script:pendingAutoAccepts.Remove($pendingSlug)
+            }
+        }
+    }
+
     Update-LockProjectOptions -Projects @($snap.projects)
-    if ($script:listView.SelectedItems.Count -eq 0 -and $script:listView.Items.Count -gt 0) {
+    if (-not $SkipEvents -and (Is-FollowIdeLockMode) -and $ideChanged) {
+        if (Select-ListViewRowBySlug -Slug $newActiveIdeSlug) {
+            $activeProj = $script:projectsBySlug[$newActiveIdeSlug]
+            $activeName = if ($null -ne $activeProj) { [string]$activeProj.repo_name } else { $newActiveIdeSlug }
+            Append-LogLine -Timestamp "" -Level "EVENT" -RepoName $activeName -Message "[AUTO] Follow IDE switched active target to $activeName"
+        }
+    } elseif ($script:listView.SelectedItems.Count -eq 0 -and $script:listView.Items.Count -gt 0) {
         Select-DefaultListViewRow
     }
 
@@ -1081,6 +1157,59 @@ function Update-TraySnapshot {
     Update-TrayQuickActions -Projects @($snap.projects)
     if (-not $SkipEvents) {
         Queue-AutoDispatchCandidates -Projects @($snap.projects)
+    }
+}
+
+function Check-PendingAutoAcceptRetries {
+    if ($script:pendingAutoAccepts.Count -eq 0) { return }
+    if ($null -ne $script:chkPause -and $script:chkPause.Checked) { return }
+    if ($null -eq $script:chkAutoAccept -or -not $script:chkAutoAccept.Checked) { return }
+    $idleSec = [DakTrayIdleUtil]::GetIdleSeconds()
+    if ($idleSec -lt $script:autoIdleThresholdSeconds) { return }
+
+    $nowUtc = [DateTime]::UtcNow
+    foreach ($slug in @($script:pendingAutoAccepts.Keys)) {
+        $entry = $script:pendingAutoAccepts[$slug]
+        if ($null -eq $entry) {
+            $script:pendingAutoAccepts.Remove($slug)
+            continue
+        }
+        $proj = $script:projectsBySlug[$slug]
+        if ($null -eq $proj) {
+            $script:pendingAutoAccepts.Remove($slug)
+            continue
+        }
+        $pState = ([string]$proj.bridge_state).Trim().ToUpperInvariant()
+        $pFp = "$slug|$([string]$proj.task_id)|$([string]$proj.bridge_state)|$([string]$proj.updated_at)"
+        if (($pState -ne "TASK_READY" -and $pState -ne "NEEDS_REVISION") -or $pFp -ne [string]$entry.Fingerprint) {
+            $script:pendingAutoAccepts.Remove($slug)
+            continue
+        }
+
+        $elapsed = ($nowUtc - [DateTime]$entry.DispatchedAt).TotalSeconds
+        if ($elapsed -lt $script:AUTO_ACCEPT_RETRY_SECONDS) {
+            continue
+        }
+
+        $repoName = if ($entry.RepoName) { [string]$entry.RepoName } else { $slug }
+        if ([int]$entry.RetryCount -lt 1) {
+            $entry.RetryCount = [int]$entry.RetryCount + 1
+            $entry.DispatchedAt = $nowUtc
+            Invoke-DispatchAction -Action "accept" -Slug $slug -RepoName $repoName
+            Append-LogLine -Timestamp "" -Level "EVENT" -RepoName $repoName -Message "[AUTO] Auto-Accept unacked after $($script:AUTO_ACCEPT_RETRY_SECONDS)s; retrying once for $repoName"
+        } else {
+            $script:pendingAutoAccepts.Remove($slug)
+            $warnMsg = "[AUTO] Auto-Accept still unacked after retry for $repoName; please click Accept Task manually"
+            Append-LogLine -Timestamp "" -Level "WARN" -RepoName $repoName -Message $warnMsg
+            if ($null -ne $script:notifyIcon) {
+                $script:notifyIcon.ShowBalloonTip(
+                    4000,
+                    "dev-architect-kit Auto-Accept Warning",
+                    $warnMsg,
+                    [System.Windows.Forms.ToolTipIcon]::Warning
+                )
+            }
+        }
     }
 }
 
@@ -1116,13 +1245,16 @@ $script:projectsBySlug = @{}
 $script:lastSnapshotLine = ""
 $script:dynamicMenuItems = New-Object System.Collections.Generic.List[System.Windows.Forms.ToolStripItem]
 $script:lastQuickActionsSignature = ""
+$script:AUTO_IDE_LOCK_SENTINEL = "__AUTO_IDE__"
+$script:activeIdeSlug = ""
 $script:lockComboSlugs = New-Object System.Collections.Generic.List[string]
 $script:lastLockSignature = ""
+$script:lockOptionsInitialized = $false
 $script:updatingLockOptions = $false
 $script:validLimitValues = @("3", "6", "10", "Unlimited")
 $script:loadingSettings = $false
 $script:updatingLimitControl = $false
-$script:savedLockSlug = ""
+$script:savedLockSlug = $script:AUTO_IDE_LOCK_SENTINEL
 $script:defaultLimit = "3"
 $script:perProjectLimits = @{}
 $script:autoBaselineDone = $false
@@ -1132,6 +1264,8 @@ $script:lastAutoRoundCount = 0
 $script:autoQueue = New-Object System.Collections.Generic.List[object]
 $script:autoWaitLoggedKeys = New-Object 'System.Collections.Generic.HashSet[string]'
 $script:autoIdleThresholdSeconds = 5.0
+$script:pendingAutoAccepts = @{}
+$script:AUTO_ACCEPT_RETRY_SECONDS = 25
 $script:engineProc = $null
 $script:stdoutTask = $null
 $script:stderrTask = $null
@@ -1288,7 +1422,7 @@ $script:chkAutoReview.Add_CheckedChanged({
         if ($null -ne $script:lblAutoRounds) {
             $script:lblAutoRounds.Text = Format-AutoRoundsLabel -Count $script:lastAutoRoundCount -MaxRounds (Get-AutoMaxRounds -Slug (Get-ActiveLimitSlug))
         }
-        if (-not $script:loadingSettings -and -not (Get-LockedReviewSlug)) {
+        if (-not $script:loadingSettings -and -not (Is-FollowIdeLockMode) -and -not (Get-LockedReviewSlug)) {
             Append-LogLine -Timestamp "" -Level "WARN" -RepoName "AUTO" -Message "[AUTO] Select a Lock project for Auto-Review to avoid cross-session sends."
         }
     }
@@ -1304,15 +1438,18 @@ $script:cmbLockProject = New-Object System.Windows.Forms.ComboBox
 $script:cmbLockProject.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
 $script:cmbLockProject.Width = 190
 $script:cmbLockProject.Margin = New-Object System.Windows.Forms.Padding(0, 0, 14, 0)
+[void]$script:cmbLockProject.Items.Add("Auto (Follow IDE)")
+$script:lockComboSlugs.Add($script:AUTO_IDE_LOCK_SENTINEL)
 [void]$script:cmbLockProject.Items.Add("(None)")
 $script:lockComboSlugs.Add("")
 $script:cmbLockProject.SelectedIndex = 0
 $script:cmbLockProject.Add_SelectedIndexChanged({
     if ($script:updatingLockOptions -or $script:loadingSettings) { return }
-    $lockedSlug = Get-LockedReviewSlug
-    $script:savedLockSlug = $lockedSlug
-    if ($lockedSlug) {
-        [void](Select-ListViewRowBySlug -Slug $lockedSlug)
+    $rawLockedSlug = Get-RawLockedSlug
+    $script:savedLockSlug = $rawLockedSlug
+    $effectiveSlug = Get-LockedReviewSlug
+    if ($effectiveSlug) {
+        [void](Select-ListViewRowBySlug -Slug $effectiveSlug)
         Update-ActionButtonsState
     }
     Sync-LimitControlsForSlug -Slug (Get-ActiveLimitSlug)
@@ -1684,6 +1821,7 @@ $script:pollTimer.Add_Tick({
     }
 
     Process-AutoDispatchQueue
+    Check-PendingAutoAcceptRetries
 })
 $script:pollTimer.Start()
 

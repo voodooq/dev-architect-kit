@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Iterable
 
@@ -62,7 +63,20 @@ class Settings(BaseModel):
         env_file: Path | None = None,
         override_roots: Iterable[str | Path] | None = None,
     ) -> "Settings":
-        dotenv_path = env_file or (PACKAGE_ROOT / ".env")
+        if env_file is not None:
+            dotenv_path = env_file
+        else:
+            candidates: list[Path] = []
+            env_bridge_raw = os.environ.get("DEV_ARCHITECT_BRIDGE_DIR", "").strip()
+            if env_bridge_raw:
+                candidates.append(Path(env_bridge_raw).expanduser().resolve().parent / ".env")
+            if getattr(sys, "frozen", False):
+                exe_dir = Path(sys.executable).resolve().parent
+                candidates.append(exe_dir / ".env")
+                candidates.append(exe_dir.parent / ".env")
+            candidates.append(PACKAGE_ROOT / ".env")
+            # NOTE: 冻结态优先从 DEV_ARCHITECT_BRIDGE_DIR 父目录或 exe 目录查找外部 .env，避免回退至 _MEIPASS
+            dotenv_path = next((p for p in candidates if p.is_file()), candidates[-1])
         file_env = _parse_dotenv(dotenv_path)
 
         def get_val(key: str, default: str) -> str:

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from dev_architect_kit.bridge import record_active_project
 from dev_architect_kit.config import Settings
 from dev_architect_kit.watcher import BridgeEvent, format_notification, send_windows_popup
 from dev_architect_kit.workspace import IGNORED_DIRS, repo_slug
@@ -124,12 +125,12 @@ def _fingerprint_str(fingerprint: tuple[str, str, str]) -> str:
 
 
 def list_visible_ide_windows(ide_keyword: str = "Antigravity") -> list[str]:
-    """Return sorted, deduplicated visible top-level window titles containing ide_keyword."""
+    """Return Z-order-preserved, deduplicated visible top-level window titles matching ide_keyword."""
     needle = ide_keyword.strip().lower()
     if not needle or platform.system() != "Windows":
         return []
 
-    # NOTE: 使用原生 Win32 ctypes 枚举窗口，避免 --noconsole exe 每 2 秒拉起 powershell.exe 闪黑框抢焦点
+    # NOTE: 使用原生 Win32 ctypes 枚举窗口并保留 Z-order（最顶层/最近活跃窗口优先），避免闪黑框抢焦点
     try:
         from ctypes import wintypes
 
@@ -145,7 +146,8 @@ def list_visible_ide_windows(ide_keyword: str = "Antigravity") -> list[str]:
         user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
         user32.GetWindowTextW.restype = ctypes.c_int
 
-        titles: set[str] = set()
+        titles: list[str] = []
+        seen: set[str] = set()
 
         def _enum_callback(hwnd: int, _lparam: int) -> bool:
             if not user32.IsWindowVisible(hwnd):
@@ -158,13 +160,14 @@ def list_visible_ide_windows(ide_keyword: str = "Antigravity") -> list[str]:
             if copied <= 0:
                 return True
             title = buf.value
-            if title and needle in title.lower():
-                titles.add(title)
+            if title and needle in title.lower() and title not in seen:
+                seen.add(title)
+                titles.append(title)
             return True
 
         callback = enum_proc_type(_enum_callback)
         user32.EnumWindows(callback, 0)
-        return sorted(titles)
+        return titles
     except (OSError, AttributeError, ValueError):
         return []
 
@@ -244,6 +247,7 @@ class TrayStateManager:
         self._auto_checked_in: dict[str, dict[str, Any]] = {}
         self._manual_overrides: dict[str, dict[str, Any]] = {}
         self._last_overrides_sig: tuple[int, int] | None = None
+        self._last_active_ide_slug = ""
 
     def set_manual_offline(self, slug: str, offline: bool) -> None:
         """Persist a manual offline override for a repository slug."""
@@ -548,6 +552,52 @@ class TrayStateManager:
         matched_windows.update(new_checkins)
         new_checkin_slugs = set(new_checkins.keys())
 
+        exact_title_to_slug: dict[str, str] = {}
+        fallback_title_to_slug: dict[str, str] = {}
+        for m_slug, m_title in matched_windows.items():
+            if m_title in consumed_titles or m_slug in new_checkin_slugs:
+                exact_title_to_slug.setdefault(m_title, m_slug)
+            else:
+                fallback_title_to_slug.setdefault(m_title, m_slug)
+
+        active_ide_slug = ""
+        for title in window_titles:
+            if title in exact_title_to_slug:
+                active_ide_slug = exact_title_to_slug[title]
+                break
+        if not active_ide_slug:
+            for title in window_titles:
+                if title in fallback_title_to_slug:
+                    active_ide_slug = fallback_title_to_slug[title]
+                    break
+
+        if active_ide_slug and active_ide_slug != self._last_active_ide_slug:
+            self._last_active_ide_slug = active_ide_slug
+            active_info = repos.get(active_ide_slug)
+            if active_info is not None:
+                active_name = str(active_info["repo_name"])
+                active_path_str = str(active_info["repo_path"]).strip()
+                if active_path_str:
+                    active_path = Path(active_path_str)
+                    if active_path.is_dir():
+                        try:
+                            record_active_project(
+                                active_path,
+                                self.settings,
+                                last_action="tray_auto_checkin",
+                            )
+                        except OSError:
+                            pass
+                events.append(
+                    TrayLogEvent(
+                        timestamp=now_iso,
+                        level="CHECK-IN",
+                        repo_slug=active_ide_slug,
+                        repo_name=active_name,
+                        message=f"Active IDE project switched to {active_name} ({active_path_str})",
+                    )
+                )
+
         overrides_dirty = False
         sessions: list[ProjectSession] = []
 
@@ -776,6 +826,7 @@ class TrayStateManager:
 
         return {
             "generated_at": now_iso,
+            "active_ide_slug": active_ide_slug,
             "counts": counts,
             "projects": [asdict(s) for s in sessions],
             "events": [asdict(e) for e in events],

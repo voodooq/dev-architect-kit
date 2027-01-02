@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dev-architect-kit"
-version = "0.2.1"
+version = "0.2.2"
 description = "Zero-API-key deterministic local MCP server for dual-mode architecture review and Antigravity closed-loop workflows."
 requires-python = ">=3.10"
 dependencies = [
